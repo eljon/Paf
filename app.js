@@ -76,6 +76,7 @@
     { v: 27, notes: 'Each step shows only its own section again. An Edit button at the top opens the whole form (type, category, details, fast offering, requestor, documents and earlier steps) for changes; Done editing returns to the step. Changes save to the cloud automatically.' },
     { v: 28, notes: 'Every open transaction has its own address (#id=…), so reloading or sharing it reopens the same form instead of the start page. Links load that one transaction directly instead of waiting for every form to download, so they no longer show "not found" on slow connections.' },
     { v: 29, notes: 'Admin login (bottom of History): only a logged-in admin sees Delete on transactions. The login lasts until the page is closed or reloaded.' },
+    { v: 30, notes: 'Admins can delete transactions from the Queue as well as History. The admin login button is at the bottom of both tabs.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -1088,6 +1089,7 @@
         </div>
         <div class="hcard__meta">${escapeHtml([f.txnType, f.category, date].filter(Boolean).join(' · '))}</div>
         ${f.purpose ? `<div class="hcard__meta">${escapeHtml(f.purpose)}</div>` : ''}
+        ${isAdmin ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button></div>` : ''}
       </div>
       <span class="hcard__chev">›</span>`;
     return card;
@@ -1213,20 +1215,24 @@
         break;
       }
       case 'del':
-        if (!isAdmin) { toast('Only an admin can delete transactions'); break; }
-        if (confirm('Delete this form?')) {
-          if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); break; }
-          window.Cloud.remove(id).then(() => {
-            setRecords(loadRecords().filter(r => r.id !== id));
-            renderHistory($('#historySearch').value);
-            toast('Deleted');
-          }).catch(err => {
-            console.error('Cloud delete failed', err);
-            toast('Not deleted — cloud error. Try again.');
-          });
-        }
+        deleteRecord(id);
         break;
     }
+  }
+
+  // Admin only: delete a transaction from the cloud (Queue or History).
+  function deleteRecord(id) {
+    if (!isAdmin) { toast('Only an admin can delete transactions'); return; }
+    if (!confirm('Delete this form?')) return;
+    if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); return; }
+    window.Cloud.remove(id).then(() => {
+      setRecords(loadRecords().filter(r => r.id !== id));
+      refreshCurrentView();
+      toast('Deleted');
+    }).catch(err => {
+      console.error('Cloud delete failed', err);
+      toast('Not deleted — cloud error. Try again.');
+    });
   }
 
   /* ================================================================
@@ -1701,8 +1707,8 @@
     return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
   }
   function renderAdmin() {
-    $('#btnAdmin').textContent = isAdmin ? 'Admin · Log out' : 'Admin login';
-    if (currentTab === 'history') renderHistory($('#historySearch').value);
+    $$('.js-admin').forEach(b => { b.textContent = isAdmin ? 'Admin · Log out' : 'Admin login'; });
+    refreshCurrentView();
   }
   function openAdminModal() {
     $('#adminPw').value = '';
@@ -1934,7 +1940,9 @@
     // queue
     $('#queueList').addEventListener('click', (e) => {
       const card = e.target.closest('[data-act]');
-      if (card) openStage(card.dataset.id);
+      if (!card) return;
+      if (card.dataset.act === 'del') deleteRecord(card.dataset.id);
+      else openStage(card.dataset.id);
     });
 
     // Edit / Done editing: toggle the whole form for this step
@@ -1978,10 +1986,10 @@
     window.addEventListener('hashchange', handleVersionRoute);
 
     // admin login / logout
-    $('#btnAdmin').addEventListener('click', () => {
+    $$('.js-admin').forEach(b => b.addEventListener('click', () => {
       if (isAdmin) { isAdmin = false; renderAdmin(); toast('Logged out of admin'); }
       else openAdminModal();
-    });
+    }));
     $$('#adminModal [data-close]').forEach(el => el.addEventListener('click', closeAdminModal));
     $('#adminPw').addEventListener('input', () => { $('#adminError').hidden = true; });
     $('#adminForm').addEventListener('submit', async (e) => {
@@ -1990,7 +1998,7 @@
         isAdmin = true;
         closeAdminModal();
         renderAdmin();
-        toast('Logged in as admin — Delete is now available in History');
+        toast('Logged in as admin — Delete is now available in Queue and History');
       } else {
         $('#adminError').hidden = false;
         $('#adminPw').select();

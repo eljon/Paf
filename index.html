@@ -7,7 +7,7 @@
   <meta name="description" content="Fill out, sign, and export the Church Payment Approval Form (PAF) from your phone." />
   <title>Payment Approval Form</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="stylesheet" href="styles.css?v=29" />
+  <link rel="stylesheet" href="styles.css?v=30" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23007aff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/><path d='M14 3v5h5'/><path d='M9 13h6'/><path d='M9 17h6'/></svg>" />
 </head>
 <body>
@@ -280,6 +280,7 @@
         <p>Nothing in the queue yet.</p>
         <button class="btn" id="btnQueueNew">Create a request</button>
       </div>
+      <button class="app-version app-version--admin js-admin" type="button">Admin login</button>
     </main>
 
     <!-- ============ HISTORY VIEW ============ -->
@@ -294,7 +295,7 @@
         <button class="btn" id="btnEmptyNew">Create a request</button>
       </div>
       <button class="app-version" id="historyVersion" type="button" aria-label="Version history"></button>
-      <button class="app-version app-version--admin" id="btnAdmin" type="button">Admin login</button>
+      <button class="app-version app-version--admin js-admin" id="btnAdmin" type="button">Admin login</button>
     </main>
 
     <!-- ============ PREVIEW / OUTPUT VIEW ============ -->
@@ -407,8 +408,8 @@
   <!-- Toast -->
   <div class="toast" id="toast" hidden></div>
 
-  <script src="firebase-config.js?v=29"></script>
-  <script type="module" src="firebase-init.js?v=29"></script>
-  <script src="app.js?v=29"></script>
+  <script src="firebase-config.js?v=30"></script>
+  <script type="module" src="firebase-init.js?v=30"></script>
+  <script src="app.js?v=30"></script>
 </body>
 </html>
