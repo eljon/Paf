@@ -75,6 +75,7 @@
     { v: 26, notes: 'Every step after submission shows the whole form for editing: transaction type and category, details, fast offering, requestor, documents, and each earlier step (acknowledgement, approvals). Changes save to the cloud automatically.' },
     { v: 27, notes: 'Each step shows only its own section again. An Edit button at the top opens the whole form (type, category, details, fast offering, requestor, documents and earlier steps) for changes; Done editing returns to the step. Changes save to the cloud automatically.' },
     { v: 28, notes: 'Every open transaction has its own address (#id=…), so reloading or sharing it reopens the same form instead of the start page. Links load that one transaction directly instead of waiting for every form to download, so they no longer show "not found" on slow connections.' },
+    { v: 29, notes: 'Admin login (bottom of History): only a logged-in admin sees Delete on transactions. The login lasts until the page is closed or reloaded.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -1175,7 +1176,7 @@
             <button class="linkbtn" data-act="open" data-id="${r.id}">Open</button>
             <button class="linkbtn" data-act="preview" data-id="${r.id}">Preview</button>
             <button class="linkbtn" data-act="dup" data-id="${r.id}">Duplicate</button>
-            <button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button>
+            ${isAdmin ? `<button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button>` : ''}
           </div>
         </div>`;
       list.appendChild(card);
@@ -1212,6 +1213,7 @@
         break;
       }
       case 'del':
+        if (!isAdmin) { toast('Only an admin can delete transactions'); break; }
         if (confirm('Delete this form?')) {
           if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); break; }
           window.Cloud.remove(id).then(() => {
@@ -1689,6 +1691,27 @@
         <div class="changelog__notes">${escapeHtml(e.notes)}</div>
       </div>`).join('');
   }
+  /* ---------- Admin (can delete transactions) ---------- */
+  // Logged in for this page only (nothing is kept on the device). Only the
+  // password's SHA-256 is stored here.
+  const ADMIN_HASH = '273173e3067b407ce1cc2a8d8f66de6cc35a7ea24a273a1fa693d1c4ab65fa4a';
+  let isAdmin = false;
+  async function sha256Hex(text) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  function renderAdmin() {
+    $('#btnAdmin').textContent = isAdmin ? 'Admin · Log out' : 'Admin login';
+    if (currentTab === 'history') renderHistory($('#historySearch').value);
+  }
+  function openAdminModal() {
+    $('#adminPw').value = '';
+    $('#adminError').hidden = true;
+    $('#adminModal').hidden = false;
+    setTimeout(() => $('#adminPw').focus(), 50);
+  }
+  function closeAdminModal() { $('#adminModal').hidden = true; }
+
   function openVersionModal(focusV) {
     renderChangelog(focusV || APP_VERSION);
     $('#versionModal').hidden = false;
@@ -1953,6 +1976,26 @@
     $('#historyVersion').addEventListener('click', () => openVersionModal(APP_VERSION));
     $$('#versionModal [data-close]').forEach(el => el.addEventListener('click', closeVersionModal));
     window.addEventListener('hashchange', handleVersionRoute);
+
+    // admin login / logout
+    $('#btnAdmin').addEventListener('click', () => {
+      if (isAdmin) { isAdmin = false; renderAdmin(); toast('Logged out of admin'); }
+      else openAdminModal();
+    });
+    $$('#adminModal [data-close]').forEach(el => el.addEventListener('click', closeAdminModal));
+    $('#adminPw').addEventListener('input', () => { $('#adminError').hidden = true; });
+    $('#adminForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (await sha256Hex($('#adminPw').value) === ADMIN_HASH) {
+        isAdmin = true;
+        closeAdminModal();
+        renderAdmin();
+        toast('Logged in as admin — Delete is now available in History');
+      } else {
+        $('#adminError').hidden = false;
+        $('#adminPw').select();
+      }
+    });
     // A different transaction link pasted into an open tab.
     window.addEventListener('hashchange', () => {
       const m = location.hash.match(/[#&]id=([A-Za-z0-9_-]+)/);
@@ -1965,6 +2008,7 @@
       if (!sigModal.hidden) closeSigModal();
       if (!$('#docModal').hidden) closeDocViewer();
       if (!$('#versionModal').hidden) closeVersionModal();
+      if (!$('#adminModal').hidden) closeAdminModal();
       const cm = $('#choiceModal');
       if (!cm.hidden && cm._finish) cm._finish(null);
     });

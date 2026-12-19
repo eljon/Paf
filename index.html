@@ -7,7 +7,7 @@
   <meta name="description" content="Fill out, sign, and export the Church Payment Approval Form (PAF) from your phone." />
   <title>Payment Approval Form</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="stylesheet" href="styles.css?v=28" />
+  <link rel="stylesheet" href="styles.css?v=29" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23007aff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/><path d='M14 3v5h5'/><path d='M9 13h6'/><path d='M9 17h6'/></svg>" />
 </head>
 <body>
@@ -294,6 +294,7 @@
         <button class="btn" id="btnEmptyNew">Create a request</button>
       </div>
       <button class="app-version" id="historyVersion" type="button" aria-label="Version history"></button>
+      <button class="app-version app-version--admin" id="btnAdmin" type="button">Admin login</button>
     </main>
 
     <!-- ============ PREVIEW / OUTPUT VIEW ============ -->
@@ -374,6 +375,23 @@
     <button class="docviewer__nav docviewer__nav--next" id="docNext" type="button" aria-label="Next">›</button>
   </div>
 
+  <!-- Admin login -->
+  <div class="modal" id="adminModal" hidden>
+    <div class="modal__backdrop" data-close></div>
+    <form class="modal__sheet" id="adminForm" autocomplete="off">
+      <div class="modal__head">
+        <strong>Admin login</strong>
+        <button class="modal__x" type="button" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="field">
+        <label for="adminPw">Password</label>
+        <input id="adminPw" type="password" autocomplete="current-password" />
+        <p class="admin-error" id="adminError" hidden>Incorrect password</p>
+      </div>
+      <button class="btn btn--accent admin-submit" type="submit">Log in</button>
+    </form>
+  </div>
+
   <!-- Version history -->
   <div class="modal" id="versionModal" hidden>
     <div class="modal__backdrop" data-close></div>
@@ -389,8 +407,8 @@
   <!-- Toast -->
   <div class="toast" id="toast" hidden></div>
 
-  <script src="firebase-config.js?v=28"></script>
-  <script type="module" src="firebase-init.js?v=28"></script>
-  <script src="app.js?v=28"></script>
+  <script src="firebase-config.js?v=29"></script>
+  <script type="module" src="firebase-init.js?v=29"></script>
+  <script src="app.js?v=29"></script>
 </body>
 </html>
