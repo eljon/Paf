@@ -84,6 +84,7 @@
     { v: 34, notes: 'Large bug-fix release. Phones no longer erase each other\'s signatures or edits: each save sends only what changed, open forms update live, and deleted forms stay deleted. Moving a step checks everything before it. Also fixed: double submits, re-signing, approver mix-ups, dates before 8 AM, long text on the printed form, and unsafe links.' },
     { v: 35, notes: 'Changing the amount or payee after an approver has signed removes the approval signatures and sends the form back For Approval. The app asks first, and Cancel puts the old value back.' },
     { v: 36, notes: 'Links are always short. Sharing a request before submitting it saves it to the cloud as Not Submitted (listed at the top of the Queue), so the link no longer carries the whole form, and photos and signatures are included. Old long links still open.' },
+    { v: 37, notes: 'The app updates itself: it checks for a new version when opened, when you come back to it, and every few minutes, and reloads when nothing would be interrupted or lost.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -2504,7 +2505,38 @@
     if (m) toast('Error: ' + m);
   });
 
+  /* ---------- Keeping the app up to date ----------
+     Browsers and open tabs hold on to an old copy of the app. Ask the site for
+     the current version and reload into it, but never while that would
+     interrupt someone or lose an unsent request. */
+  let updateTold = false;
+  async function checkForUpdate() {
+    try {
+      // cache: 'reload' also replaces the stored page, so the reload gets it.
+      const res = await fetch(location.pathname, { cache: 'reload' });
+      const m = res.ok && (await res.text()).match(/app\.js\?v=(\d+)/);
+      if (!m || +m[1] <= APP_VERSION) return;
+    } catch { return; }                                // offline: try again later
+    const el = document.activeElement;
+    const typing = el && /^(INPUT|TEXTAREA)$/.test(el.tagName);
+    const inModal = $$('.modal, .docviewer').some(x => !x.hidden);
+    if (hasUnsent()) {
+      if (!updateTold) toast('A new version is ready. Submit or share this request, then reopen the app.');
+      updateTold = true;
+    } else if (!typing && !inModal && !busy && !saves && !autoSaveTimer && !editStage) {
+      location.reload();
+    }
+  }
+  function keepUpdated() {
+    // Straight after a reload, don't reload again (the site may be mid-update).
+    const nav = performance.getEntriesByType('navigation')[0];
+    if (!nav || nav.type !== 'reload') checkForUpdate();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+    setInterval(() => { if (!document.hidden) checkForUpdate(); }, 5 * 60 * 1000);
+  }
+
   function init() {
+    keepUpdated();
     clearOldDeviceData();
     bind();
     updateConditionals();
