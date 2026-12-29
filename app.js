@@ -78,6 +78,7 @@
     { v: 29, notes: 'Admin login (bottom of History): only a logged-in admin sees Delete on transactions. The login lasts until the page is closed or reloaded.' },
     { v: 30, notes: 'Admins can delete transactions from the Queue as well as History. The admin login button is at the bottom of both tabs.' },
     { v: 31, notes: 'Fixed details leaking between forms: starting a new request no longer carries over the previous form\'s transaction number, approver names and dates, or step. Duplicate copies only the request details (no signatures, receipt or approvals). The Bishop check for the 1st approver only runs at the approval step.' },
+    { v: 32, notes: 'Queue cards show the transaction number (e.g. PAF-0020) under the payee, as History does.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -1092,6 +1093,7 @@
           <span class="hcard__payee">${escapeHtml(f.payee || 'Untitled')}</span>
           <span class="hcard__amount">${amt}</span>
         </div>
+        ${f.txnNo ? `<div class="hcard__txnno">${escapeHtml(f.txnNo)}</div>` : ''}
         <div class="hcard__meta">${escapeHtml([f.txnType, f.category, date].filter(Boolean).join(' · '))}</div>
         ${f.purpose ? `<div class="hcard__meta">${escapeHtml(f.purpose)}</div>` : ''}
         ${isAdmin ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button></div>` : ''}
