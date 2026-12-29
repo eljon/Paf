@@ -85,6 +85,17 @@ if (configured) {
       async remove(id) {
         await fs.deleteDoc(fs.doc(col, id));
       },
+
+      // Delete a request only while it's still unsubmitted.
+      async removeDraft(id) {
+        const ref = fs.doc(col, id);
+        await fs.runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          if (snap.data().status !== "draft") throw { code: "submitted" };
+          tx.delete(ref);
+        });
+      },
     };
 
     window.dispatchEvent(new Event("cloud-ready"));

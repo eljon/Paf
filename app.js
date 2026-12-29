@@ -85,6 +85,7 @@
     { v: 35, notes: 'Changing the amount or payee after an approver has signed removes the approval signatures and sends the form back For Approval. The app asks first, and Cancel puts the old value back.' },
     { v: 36, notes: 'Links are always short. Sharing a request before submitting it saves it to the cloud as Not Submitted (listed at the top of the Queue), so the link no longer carries the whole form, and photos and signatures are included. Old long links still open.' },
     { v: 37, notes: 'The app updates itself: it checks for a new version when opened, when you come back to it, and every few minutes, and reloads when nothing would be interrupted or lost.' },
+    { v: 38, notes: 'New requests save themselves to the cloud as soon as they have a payee or an uploaded document, and wait in the Queue under Not Submitted. Anyone can delete a request that has not been submitted.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -578,6 +579,7 @@
   let base = null;       // cloud copy the open form was last in step with
   let openToken = 0;     // changes whenever another form is opened
   let saves = 0;         // saves in progress
+  let saveFailing = false;   // the last save didn't reach the cloud
   let canRetry = false;  // the last failure may be temporary (e.g. no signal)
   let saveChain = Promise.resolve();
   const clone = o => JSON.parse(JSON.stringify(o));
@@ -615,6 +617,7 @@
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
     if (!cloudReady()) {
+      saveFailing = canRetry = true;
       if (!quiet) toast('Not connected to the cloud — nothing was saved. Check your connection and try again.');
       return Promise.resolve(null);
     }
@@ -704,6 +707,7 @@
       saveFailed(id, err);
       return null;
     } finally { clearTimeout(timer); }
+    saveFailing = false;
     const listed = loadRecords().find(r => r.id === id);
     const latest = listed && (listed.rev || 0) > record.rev ? listed : record;
     if (listed) setRecords(loadRecords().map(r => r.id === id ? latest : r));
@@ -721,6 +725,7 @@
   function saveFailed(id, err) {
     const code = (err && err.code) || (err && err.message) || 'unknown';
     console.error('Cloud save failed', err);
+    saveFailing = true;
     const isOpen = state.editingId === id;
     if (code === 'deleted') { if (isOpen) closeDeleted(); return; }
     canRetry = code !== 'moved' && code !== 'too-large';
@@ -1055,6 +1060,7 @@
   // A new request with something in it that hasn't been submitted.
   function hasUnsent() {
     if (isStage() || editStage || base) return false;   // already in the cloud
+    if ((autoSaveTimer || saves) && !saveFailing) return false;   // on its way there
     const f = collect().fields;
     return !!(f.amount || f.payee || f.purpose || state.receipts.length || Object.keys(state.signatures).length);
   }
@@ -1328,28 +1334,39 @@
      Draft autosave
      ================================================================ */
   // A form already in the cloud saves each change (signatures, photos, fields)
-  // straight to the cloud. A new request is only saved when it's submitted.
+  // straight to the cloud. So does a new request, from its payee or first document.
   let autoSaveTimer = null;
   function saveDraft(delay = 1500) {
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
     if (isStage()) renderStageSummary();             // keep the header in step with edits
-    if (!state.editingId || !(isStage() || isDraft())) return;
+    const inCloud = state.editingId && (isStage() || isDraft());
+    if (!inCloud && !(formMode === 'create' && !base && worthSaving())) return;
     autoSaveTimer = setTimeout(autoSave, delay);
   }
+  // A new request saves itself (as Not Submitted) once it has a payee or a document.
+  function worthSaving() {
+    return !!form.elements['payee'].value.trim() || state.receipts.length > 0;
+  }
+  const autoStatus = () => formMode === 'create' && !base ? 'draft' : undefined;
   async function autoSave() {
     if (saves) { autoSaveTimer = setTimeout(autoSave, 300); return; }
     autoSaveTimer = null;
     const token = openToken;
     // The other approver may have signed on another phone: finish the step.
-    const saved = await persist();
+    const isNew = !!autoStatus();
+    const saved = await persist(autoStatus(), { quiet: saveFailing });
     if (token !== openToken) return;
+    if (saved && isNew && saved.status === 'draft' && currentTab === 'form') {
+      setRecordURL(saved.id);                         // a reload reopens it
+      toast('Saved. Until you submit it, find it in the Queue under Not Submitted.');
+    }
     if (saved) finishApproval();
     else if (canRetry && !autoSaveTimer) autoSaveTimer = setTimeout(autoSave, 10000);
   }
   // Save a pending edit now, before the form is replaced or the app is hidden.
   function flushAutoSave() {
-    if (autoSaveTimer) persist(undefined, { quiet: true, flush: true });
+    if (autoSaveTimer) persist(autoStatus(), { quiet: true, flush: true });
   }
   function dropPendingSave() { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
   function finishApproval() {
@@ -1364,6 +1381,7 @@
     clearTimeout(advanceTimer);
     openToken++;
     base = null;
+    saveFailing = false;
     form.reset();                 // no radio defaults — the wizard requires a choice
     // reset() leaves hidden inputs alone (setting their value moves the
     // default too), so clear them or they leak into the next form: status,
@@ -1401,7 +1419,7 @@
         ${f.txnNo ? `<div class="hcard__txnno">${escapeHtml(f.txnNo)}</div>` : ''}
         <div class="hcard__meta">${escapeHtml([f.txnType, f.category, date].filter(Boolean).join(' · '))}</div>
         ${f.purpose ? `<div class="hcard__meta">${escapeHtml(f.purpose)}</div>` : ''}
-        ${isAdmin ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button></div>` : ''}
+        ${isAdmin || r.status === 'draft' ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button></div>` : ''}
       </div>
       <span class="hcard__chev">›</span>`;
     return card;
@@ -1538,7 +1556,8 @@
         formMode = 'create';
         switchTab('form');
         showDetails();
-        toast('Duplicated — submit to keep');
+        toast('Duplicated');
+        saveDraft();
         break;
       }
       case 'del':
@@ -1547,8 +1566,44 @@
     }
   }
 
-  // Admin only: delete a transaction from the cloud (Queue or History).
+  // Clear: throw the new request away, with its saved copy if it has one.
+  async function clearRequest() {
+    if (busy) return;
+    const id = state.editingId;
+    if (!confirm(base ? 'Delete this request? It will be removed for everyone.' : 'Clear this request and start over?')) return;
+    dropPendingSave();
+    const mayBeSaved = !!id && (!!base || saves > 0 || saveFailing);
+    const pending = saveChain;
+    newForm();
+    switchTab('form');
+    if (!mayBeSaved || !cloudReady()) return;
+    await pending;                                    // let a save under way finish first
+    removeDraft(id);
+  }
+  function removeDraft(id) {
+    return window.Cloud.removeDraft(id).then(() => {
+      setRecords(loadRecords().filter(r => r.id !== id));
+      refreshCurrentView();
+      toast('Deleted');
+    }).catch(err => {
+      console.error('Draft delete failed', err);
+      toast(err && err.code === 'submitted'
+        ? 'Not deleted — someone has already submitted this request.'
+        : 'Not deleted — cloud error. Delete it from the Queue.');
+    });
+  }
+
+  // Delete a transaction from the cloud (Queue or History): admins can delete
+  // any, everyone can delete a request that hasn't been submitted.
   function deleteRecord(id) {
+    const rec = loadRecords().find(r => r.id === id);
+    if (rec && rec.status === 'draft') {
+      if (!confirm('Delete this request? It will be removed for everyone.')) return;
+      if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); return; }
+      if (state.editingId === id) { dropPendingSave(); newForm(); }
+      removeDraft(id);
+      return;
+    }
     if (!isAdmin) { toast('Only an admin can delete transactions'); return; }
     if (!confirm('Delete this form?')) return;
     if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); return; }
@@ -2280,7 +2335,7 @@
 
     // action bar
     $('#btnPreview').addEventListener('click', showPreview);
-    $('#btnClear').addEventListener('click', () => { if (confirm('Start a new request?')) { newForm(); switchTab('form'); } });
+    $('#btnClear').addEventListener('click', clearRequest);
     $('#btnPrint').addEventListener('click', doPdf);
     $('#btnPng').addEventListener('click', doPng);
 
