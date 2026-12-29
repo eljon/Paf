@@ -79,6 +79,7 @@
     { v: 30, notes: 'Admins can delete transactions from the Queue as well as History. The admin login button is at the bottom of both tabs.' },
     { v: 31, notes: 'Fixed details leaking between forms: starting a new request no longer carries over the previous form\'s transaction number, approver names and dates, or step. Duplicate copies only the request details (no signatures, receipt or approvals). The Bishop check for the 1st approver only runs at the approval step.' },
     { v: 32, notes: 'Queue cards show the transaction number (e.g. PAF-0020) under the payee, as History does.' },
+    { v: 33, notes: 'Transaction numbers come from a shared counter in the cloud, so two phones submitting at the same time (or before the list has loaded) can no longer get the same PAF number.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -509,22 +510,30 @@
   /* ---------- Persist + workflow transitions ---------- */
   function genId() { return 'rec_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 
-  // Next sequential transaction number across all known records.
-  function nextTxnSeq() {
-    const max = loadRecords().reduce((m, r) => {
+  // Highest transaction number among the records loaded so far.
+  function maxLocalTxnSeq() {
+    return loadRecords().reduce((m, r) => {
       const n = parseInt(r.fields && r.fields.txnSeq, 10);
       return n > m ? n : m;
     }, 0);
-    return max + 1;
   }
   function formatTxnNo(seq) { return 'PAF-' + String(seq).padStart(4, '0'); }
 
-  // Assign a transaction number to the form the first time it's submitted.
-  function ensureTxnNo() {
-    if (form.elements['txnNo'] && !form.elements['txnNo'].value) {
-      const seq = nextTxnSeq();
+  // Give the form a transaction number the first time it's submitted. The
+  // number comes from a shared cloud counter, so it's unique across phones.
+  // Resolves false (and says so) if the cloud can't hand one out.
+  async function ensureTxnNo() {
+    if (!form.elements['txnNo'] || form.elements['txnNo'].value) return true;
+    if (!cloudReady()) { toast('Not connected to the cloud — nothing was saved. Check your connection and try again.'); return false; }
+    try {
+      const seq = await window.Cloud.nextTxnSeq(maxLocalTxnSeq());
       form.elements['txnSeq'].value = String(seq);
       form.elements['txnNo'].value = formatTxnNo(seq);
+      return true;
+    } catch (err) {
+      console.error('Txn number failed', err);
+      toast('Not saved — couldn\'t get a transaction number (' + ((err && (err.code || err.message)) || 'unknown') + '). Try again.');
+      return false;
     }
   }
 
@@ -630,7 +639,7 @@
   // Create → submit a new request (enters the "For Withdrawal" queue).
   async function submitRequest() {
     if (!validateStage()) return;
-    ensureTxnNo();
+    if (!await ensureTxnNo()) return;
     if (!await persist('withdrawal')) return;
     toast('Sent for withdrawal');
     newForm();

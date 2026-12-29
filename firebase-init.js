@@ -53,6 +53,21 @@ if (configured) {
         return snap.exists() ? snap.data() : null;
       },
 
+      // Hand out the next transaction number atomically, so two phones can
+      // never get the same one. The counter lives in transactions/_counter;
+      // it has no createdAt, so the lists (ordered by createdAt) never show it.
+      // atLeast seeds it from the highest number already in use.
+      async nextTxnSeq(atLeast = 0) {
+        const ref = fs.doc(col, "_counter");
+        return fs.runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          const cur = snap.exists() ? Number(snap.data().seq) || 0 : 0;
+          const next = Math.max(cur, atLeast) + 1;
+          tx.set(ref, { id: "_counter", seq: next });
+          return next;
+        });
+      },
+
       // Save/update a record. The whole record — including receipt/document
       // photos as inline data URIs — is written to one Firestore document.
       // (Firestore caps a document at ~1 MB, so photos are compressed small.)
