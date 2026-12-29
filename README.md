@@ -48,7 +48,7 @@ in the same document; no Firebase Storage is used). Nothing is kept on the
 device. A step only moves forward once Firestore confirms the save; if it
 can't be saved, the app says so and the form stays as it is. On a form already
 in the cloud, signatures and photos are saved as soon as they're added. A new
-request is saved when it's submitted.
+request is saved when it's submitted, or when it's shared (as Not Submitted).
 
 > **Note on photos:** photos are stored inline and Firestore caps a document at
 > **1 MB**, so each upload is automatically compressed (stepping quality and

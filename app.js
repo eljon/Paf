@@ -35,6 +35,7 @@
 
   /* ---------- Workflow statuses ---------- */
   const STATUS_LABEL = {
+    draft:           'Not Submitted',   // shared before being submitted
     withdrawal:      'For Withdrawal',
     acknowledgement: 'For Acknowledgement',
     documents:       'For Document Upload',
@@ -82,6 +83,7 @@
     { v: 33, notes: 'Transaction numbers come from a shared counter in the cloud, so two phones submitting at the same time (or before the list has loaded) can no longer get the same PAF number.' },
     { v: 34, notes: 'Large bug-fix release. Phones no longer erase each other\'s signatures or edits: each save sends only what changed, open forms update live, and deleted forms stay deleted. Moving a step checks everything before it. Also fixed: double submits, re-signing, approver mix-ups, dates before 8 AM, long text on the printed form, and unsafe links.' },
     { v: 35, notes: 'Changing the amount or payee after an approver has signed removes the approval signatures and sends the form back For Approval. The app asks first, and Cancel puts the old value back.' },
+    { v: 36, notes: 'Links are always short. Sharing a request before submitting it saves it to the cloud as Not Submitted (listed at the top of the Queue), so the link no longer carries the whole form, and photos and signatures are included. Old long links still open.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -257,6 +259,10 @@
   const isStage = () => STAGES.includes(formMode);
   // True once the open form has reached (or passed) the given stage.
   const reached = st => STAGES.indexOf(formMode) >= STAGES.indexOf(st);
+  // A request shared before it's submitted is in the cloud as a draft: it opens
+  // as a request form, but saves and updates live like any other step.
+  const modeOf = st => st === 'draft' ? 'create' : st;
+  const isDraft = () => formMode === 'create' && !!base;
   let editStage = null;   // stage to return to after changing a wizard answer
   let editAll = false;    // Edit tapped: show the whole form, not just this step
 
@@ -379,7 +385,7 @@
   function showDetails() {
     if (formMode === 'wizard') {
       formMode = editStage || 'create';
-      if (editStage) saveDraft();                 // save the changed answer
+      if (editStage || base) saveDraft();         // save the changed answer
       editStage = null;
     }
     $('#wizard').hidden = true;
@@ -702,8 +708,8 @@
     if (listed) setRecords(loadRecords().map(r => r.id === id ? latest : r));
     else setRecords([latest, ...loadRecords()]);
     if (state.editingId === id) {
-      if (from && isStage()) {
-        if (status || voided) { formMode = record.status; form.elements['status'].value = record.status; }
+      if (from && (isStage() || isDraft())) {
+        if (status || voided) { formMode = modeOf(record.status); form.elements['status'].value = record.status; }
         absorb(latest, mine);
       } else if (!from) base = clone(latest);
     }
@@ -726,7 +732,7 @@
   // Bring another phone's changes into the open form, leaving alone anything
   // edited here that isn't saved yet. `sent` is what this phone just saved.
   function absorb(rec, sent) {
-    if (!base || !isStage()) return;
+    if (!base || !(isStage() || isDraft())) return;
     const old = base;
     const mine = collect();
     const formShown = currentTab === 'form' && !$('#viewForm').hidden;
@@ -753,7 +759,7 @@
     if (docs.join() !== mine.receipts.join()) { state.receipts = docs; changed = true; }
 
     const st = rec.status || 'withdrawal';
-    if (st !== formMode) {                              // someone moved it on
+    if (modeOf(st) !== formMode) {                              // someone moved it on
       if (formShown && !autoSaveTimer && sigModal.hidden) reloadOpenForm(rec.id);
       return;
     }
@@ -943,7 +949,7 @@
     editAll = false;
     const st = rec.status || 'withdrawal';
     if (form.elements['status']) form.elements['status'].value = st;
-    formMode = st;
+    formMode = modeOf(st);
     switchTab('form');
     setRecordURL(id);
   }
@@ -1047,7 +1053,7 @@
 
   // A new request with something in it that hasn't been submitted.
   function hasUnsent() {
-    if (isStage() || editStage) return false;
+    if (isStage() || editStage || base) return false;   // already in the cloud
     const f = collect().fields;
     return !!(f.amount || f.payee || f.purpose || state.receipts.length || Object.keys(state.signatures).length);
   }
@@ -1327,7 +1333,7 @@
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
     if (isStage()) renderStageSummary();             // keep the header in step with edits
-    if (!state.editingId || !isStage()) return;
+    if (!state.editingId || !(isStage() || isDraft())) return;
     autoSaveTimer = setTimeout(autoSave, delay);
   }
   async function autoSave() {
@@ -1404,6 +1410,7 @@
     const recs = loadRecords();
     const mount = $('#queueList');
     const groups = ['withdrawal', 'acknowledgement', 'documents', 'approval', 'recording'];
+    if (recs.some(r => r.status === 'draft')) groups.unshift('draft');   // only when there are any
     const total = recs.filter(r => groups.includes(r.status || 'withdrawal')).length;
     $('#queueEmpty').hidden = total !== 0;
     mount.hidden = total === 0;
@@ -1906,52 +1913,24 @@
   /* ================================================================
      Share a transaction
      ================================================================ */
-  const SHARE_MAX = 200000;  // links carry signatures; photos are left out
   let pendingShareId = null; // a shared #id= waiting for cloud data to arrive
 
-  function b64EncodeUnicode(s) { return btoa(unescape(encodeURIComponent(s))); }
   function b64DecodeUnicode(s) { return decodeURIComponent(escape(atob(s))); }
-  function toUrlSafe(b) { return b.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
   function fromUrlSafe(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return s; }
-
-  // Encode the current transaction into a link. Photos (receipts) are never
-  // put in the URL — they're too large; signatures are kept.
-  function buildShareURL() {
-    const rec = collect();
-    const hadReceipts = (rec.receipts || []).length > 0;
-    const variants = [
-      { fields: rec.fields, signatures: rec.signatures },  // fields + signatures
-      { fields: rec.fields },                              // fallback: fields only
-    ];
-    const base = location.origin + location.pathname;
-    for (let i = 0; i < variants.length; i++) {
-      const enc = toUrlSafe(b64EncodeUnicode(JSON.stringify({ v: 1, ...variants[i] })));
-      const url = base + '#t=' + enc;
-      if (url.length <= SHARE_MAX || i === variants.length - 1) {
-        return { url, hadReceipts, droppedSigs: i > 0 };
-      }
-    }
-  }
 
   async function shareTransaction() {
     const f = collect().fields;
     if (!f.payee && !f.amount && !f.purpose) { toast('Add transaction details first'); return; }
 
-    const st = form.elements['status'] ? form.elements['status'].value : '';
-    let url, note = '';
-
-    // Prefer a link to the saved cloud transaction: the recipient opens it at
-    // this exact stage and works on the same record. Fall back to a
-    // self-contained snapshot when nothing is saved yet or there's no cloud.
-    if (state.editingId && window.Cloud && window.Cloud.enabled) {
-      if (!await persist(st || undefined)) return;    // push the latest state first
-      url = location.origin + location.pathname + '#id=' + state.editingId;
-    } else {
-      const out = buildShareURL();
-      url = out.url;
-      note = out.droppedSigs ? ' — too large; signatures not included'
-        : out.hadReceipts ? ' — photos not included in link' : '';
-    }
+    // The link points at the cloud copy, so it's always short. A request that
+    // hasn't been submitted yet is saved as a draft first.
+    if (busy) return;
+    busy = true;
+    try {
+      if (!await persist(isStage() ? form.elements['status'].value || undefined : 'draft')) return;
+    } finally { busy = false; }
+    setRecordURL(state.editingId);
+    const url = location.origin + location.pathname + '#id=' + state.editingId;
 
     if (navigator.share) {
       try {
@@ -1963,7 +1942,7 @@
     }
     try {
       await navigator.clipboard.writeText(url);
-      toast('Link copied' + note);
+      toast('Link copied');
     } catch (e) {
       window.prompt('Copy this link:', url);
     }
@@ -2021,7 +2000,7 @@
       fetchRecord(id);
       return true;
     }
-    // Self-contained snapshot (#t=...) — used offline / for unsaved forms.
+    // Self-contained snapshot (#t=...): long links made by older versions still open.
     const m = (location.hash || '').match(/[#&]t=([^&]+)/);
     if (!m) return false;
     try {
