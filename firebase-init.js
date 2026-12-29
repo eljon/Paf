@@ -31,12 +31,12 @@ if (configured) {
       enabled: true,
 
       // Real-time subscription to all transactions (newest first).
-      subscribe(cb) {
+      subscribe(cb, onError) {
         const q = fs.query(col, fs.orderBy("createdAt", "desc"));
         return fs.onSnapshot(
           q,
           snap => cb(snap.docs.map(d => d.data())),
-          err => console.error("[Cloud] subscribe error:", err)
+          err => { console.error("[Cloud] subscribe error:", err); if (onError) onError(err); }
         );
       },
 
@@ -68,12 +68,18 @@ if (configured) {
         });
       },
 
-      // Save/update a record. The whole record — including receipt/document
-      // photos as inline data URIs — is written to one Firestore document.
+      // Read the latest copy of a record, let fn(current | null) build the new
+      // one, and write it, all in one transaction: if another phone saves in
+      // between, Firestore re-runs fn on the newer copy. fn may throw to refuse.
       // (Firestore caps a document at ~1 MB, so photos are compressed small.)
-      async save(record) {
-        await fs.setDoc(fs.doc(col, record.id), record);
-        return record;
+      async change(id, fn) {
+        const ref = fs.doc(col, id);
+        return fs.runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          const next = fn(snap.exists() ? snap.data() : null);
+          tx.set(ref, next);
+          return next;
+        });
       },
 
       async remove(id) {
@@ -85,10 +91,11 @@ if (configured) {
     console.info("[Cloud] Firebase enabled.");
   } catch (err) {
     console.error("[Cloud] Firebase init failed:", err);
-    window.Cloud = { enabled: false };
+    window.Cloud = { enabled: false, failed: true };
     window.dispatchEvent(new Event("cloud-failed"));
   }
 } else {
   // The app is cloud-only; without a config nothing can be saved.
+  window.Cloud.failed = true;
   window.addEventListener("DOMContentLoaded", () => window.dispatchEvent(new Event("cloud-failed")));
 }

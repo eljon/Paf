@@ -80,6 +80,7 @@
     { v: 31, notes: 'Fixed details leaking between forms: starting a new request no longer carries over the previous form\'s transaction number, approver names and dates, or step. Duplicate copies only the request details (no signatures, receipt or approvals). The Bishop check for the 1st approver only runs at the approval step.' },
     { v: 32, notes: 'Queue cards show the transaction number (e.g. PAF-0020) under the payee, as History does.' },
     { v: 33, notes: 'Transaction numbers come from a shared counter in the cloud, so two phones submitting at the same time (or before the list has loaded) can no longer get the same PAF number.' },
+    { v: 34, notes: 'Large bug-fix release. Phones no longer erase each other\'s signatures or edits: each save sends only what changed, open forms update live, and deleted forms stay deleted. Moving a step checks everything before it. Also fixed: double submits, re-signing, approver mix-ups, dates before 8 AM, long text on the printed form, and unsafe links.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -177,7 +178,13 @@
      ================================================================ */
   function updateConditionals() {
     // Only the request-side Fast Offering card (recipient name/MRN).
-    $('#fastOfferingCard').hidden = form.elements['category'].value !== 'Fast Offering';
+    const isFO = form.elements['category'].value === 'Fast Offering';
+    $('#fastOfferingCard').hidden = !isFO;
+    if (!isFO && form.elements['category'].value) {     // stale fast offering answers
+      $$('input[name="foType"]', form).forEach(el => { el.checked = false; });
+      form.elements['foRecipient'].value = '';
+      form.elements['foMRN'].value = '';
+    }
     syncRequestorSame();
     syncCaExcess();
   }
@@ -225,16 +232,17 @@
     const docs = state.receipts || [];
     card.hidden = !isStage() || !$('#receiptsCard').hidden || docs.length === 0;
     grid.innerHTML = docs.map((src, i) =>
-      `<button type="button" class="receipt" data-i="${i}"><img src="${src}" alt="Document ${i + 1}"></button>`
+      `<button type="button" class="receipt" data-i="${i}"><img src="${safeImg(src)}" alt="Document ${i + 1}"></button>`
     ).join('');
   }
 
   // Cash received equals the amount requested; excess = requested − spent.
   function computeExcess() {
     const rec = parseFloat(form.elements['amount'].value) || 0;
-    const spent = parseFloat(form.elements['caSpent'].value) || 0;
-    const excess = Math.max(0, rec - spent);
-    form.elements['caExcess'].value = (rec || spent) ? excess.toFixed(2) : '';
+    const spentRaw = form.elements['caSpent'].value;
+    const spent = parseFloat(spentRaw);
+    const ok = radioVal('txnType') === 'Cash Advance' && spentRaw !== '' && spent >= 0 && spent <= rec;
+    form.elements['caExcess'].value = ok ? (rec - spent).toFixed(2) : '';
   }
 
   /* ================================================================
@@ -262,6 +270,7 @@
     const words = String(v || '').toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
     if (!words.length) return false;
     if (words.length === 1 && words[0] === 'bishop') return true;
+    if ((words.includes('bishop') || words.includes('bp')) && words.includes('serrano')) return true;
     return BISHOP.toLowerCase().split(/\s+/).every(w => words.includes(w));
   }
 
@@ -303,8 +312,19 @@
   function checkBishopRule() {
     if (!enforceBishopNotApprover()) return;
     renderSignatures();
+    if (reached('recording')) { backToApproval(); return; }
     saveDraft();
     toast('The Bishop is receiving this payment, so he can\'t approve it. A counselor must sign.');
+  }
+
+  // Approved already, but the approval no longer stands: approve it again.
+  async function backToApproval() {
+    const token = openToken;
+    if (!await persist('approval') || token !== openToken) return;
+    formMode = 'approval';
+    form.elements['status'].value = 'approval';
+    if (currentTab === 'form' && !$('#viewForm').hidden) { const y = window.scrollY; showDetails(); window.scrollTo(0, y); }
+    toast('The Bishop is receiving this payment, so he can\'t approve it. It\'s back For Approval.');
   }
 
   function radioVal(name) {
@@ -395,7 +415,7 @@
   // Which action-bar buttons show for the current mode.
   function renderStageActions() {
     ['#btnSubmitRequest', '#btnClear', '#btnPreview', '#btnSubmitDocs',
-     '#btnMarkWithdrawn', '#btnConfirmAck', '#btnMarkRecorded']
+     '#btnMarkWithdrawn', '#btnConfirmAck', '#btnFinishApproval', '#btnMarkRecorded']
       .forEach(id => { $(id).hidden = true; });
     if (currentTab !== 'form') { $('#formActions').hidden = true; return; }
     $('#formActions').hidden = false;
@@ -417,8 +437,10 @@
         $('#btnSubmitDocs').hidden = false;
         break;
       case 'approval':
-        // No approve button — both approver signatures complete the approval.
+        // Both signatures complete the approval by themselves; the button is
+        // only for finishing one that couldn't be saved at the time.
         $('#btnPreview').hidden = false;
+        $('#btnFinishApproval').hidden = !bothApproversSigned();
         break;
       case 'recording':
         $('#btnPreview').hidden = false;
@@ -431,7 +453,7 @@
 
   function renderStageSummary() {
     const f = collect().fields;
-    const amt = f.amount ? '₱' + Number(f.amount).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '';
+    const amt = money(f.amount) ? '₱' + money(f.amount) : '';
     const date = f.activityDate ? fmtLongDate(f.activityDate) : '';
     const meta = [f.txnType, f.category, date].filter(Boolean).join(' · ');
     $('#stageSummary').innerHTML =
@@ -526,7 +548,9 @@
     if (!form.elements['txnNo'] || form.elements['txnNo'].value) return true;
     if (!cloudReady()) { toast('Not connected to the cloud — nothing was saved. Check your connection and try again.'); return false; }
     try {
+      const token = openToken;
       const seq = await window.Cloud.nextTxnSeq(maxLocalTxnSeq());
+      if (token !== openToken) return false;          // left the form meanwhile
       form.elements['txnSeq'].value = String(seq);
       form.elements['txnNo'].value = formatTxnNo(seq);
       return true;
@@ -537,56 +561,209 @@
     }
   }
 
-  // Build the current record and save it to Firestore. Resolves to the record
-  // once the cloud has it, or null if it couldn't be saved (nothing changes).
+  /* ---------- Saving ----------
+     Several people work on the same form from different phones, so a save never
+     writes the whole form. It works out what changed on this phone since the
+     form was loaded (`base`) and applies only that to the latest cloud copy. */
   const SAVE_TIMEOUT = 20000;
-  let saving = null;
-  async function persist(status, { quiet = false } = {}) {
+  let base = null;       // cloud copy the open form was last in step with
+  let openToken = 0;     // changes whenever another form is opened
+  let saves = 0;         // saves in progress
+  let canRetry = false;  // the last failure may be temporary (e.g. no signal)
+  let saveChain = Promise.resolve();
+  const clone = o => JSON.parse(JSON.stringify(o));
+
+  // Names whose values differ between two objects ('' and missing are equal).
+  function changedKeys(from = {}, to = {}) {
+    return [...new Set([...Object.keys(from), ...Object.keys(to)])]
+      .filter(k => (from[k] || '') !== (to[k] || ''));
+  }
+
+  // Apply the difference between `from` and `mine` onto the cloud copy `cur`.
+  function mergeChanges(cur, from, mine) {
+    const next = clone(cur);
+    next.fields = next.fields || {};
+    next.signatures = next.signatures || {};
+    changedKeys(from.fields, mine.fields).forEach(k => {
+      if (k !== 'status') next.fields[k] = mine.fields[k] || '';
+    });
+    changedKeys(from.signatures, mine.signatures).forEach(k => {
+      if (mine.signatures[k]) next.signatures[k] = mine.signatures[k];
+      else delete next.signatures[k];
+    });
+    next.receipts = mergeList(cur.receipts, from.receipts, mine.receipts);
+    return next;
+  }
+  function mergeList(cur = [], from = [], mine = []) {
+    const kept = cur.filter(x => mine.includes(x) || !from.includes(x));
+    return kept.concat(mine.filter(x => !from.includes(x) && !kept.includes(x)));
+  }
+
+  // Save the open form. Resolves to the saved record, or null if it couldn't be
+  // saved (the user is told, and the form stays as it is).
+  // flush: the form is about to be replaced, so capture it right now.
+  function persist(status, { quiet = false, flush = false } = {}) {
     clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
     if (!cloudReady()) {
       if (!quiet) toast('Not connected to the cloud — nothing was saved. Check your connection and try again.');
-      return null;
+      return Promise.resolve(null);
     }
-    if (saving) await saving.catch(() => {});           // one save at a time
     if (!state.editingId) state.editingId = genId();    // a retry reuses the same id
-    const payload = collect();
-    if (status) payload.fields.status = status;
+    const token = openToken;
+    const capture = () => ({ id: state.editingId, from: base, mine: clone(collect()) });
+    const early = flush ? capture() : null;
+    saves++;
+    const run = saveChain.then(() => {
+      if (!early && token !== openToken) return null;   // another form is open now
+      return writeChanges(early || capture(), status);
+    }).finally(() => { saves--; });
+    saveChain = run.catch(() => {});
+    return run;
+  }
+
+  async function writeChanges({ id, from, mine }, status) {
     const now = new Date().toISOString();
-    const existing = state.editingId && loadRecords().find(r => r.id === state.editingId);
-    const record = existing
-      ? { ...existing, ...payload, updatedAt: now }
-      : { id: state.editingId, ...payload, createdAt: now, updatedAt: now };
-    if (status) record.status = status;
-    if (docChars(record) > FIRESTORE_MAX) {
-      toast('Not saved — this form is too large for the cloud. Remove a photo and try again.');
-      return null;
-    }
-    const timeout = new Promise((_, rej) => setTimeout(() => rej({ code: 'timeout' }), SAVE_TIMEOUT));
-    saving = Promise.race([window.Cloud.save(record), timeout]);
+    const build = cur => {
+      if (!cur && from) throw { code: 'deleted' };
+      // Moving a step only counts from the step this phone was showing.
+      if (status && from && (cur.status || 'withdrawal') !== (from.status || 'withdrawal')) throw { code: 'moved' };
+      const next = mergeChanges(cur || { id, createdAt: now }, from || {}, mine);
+      // (A resent submit that had already arrived keeps the step it's at.)
+      next.status = (status && (from || !cur) ? status : next.status) || 'withdrawal';
+      next.fields.status = next.status;
+      next.updatedAt = now;
+      next.rev = (next.rev || 0) + 1;
+      if (docChars(next) > FIRESTORE_MAX) throw { code: 'too-large' };
+      return next;
+    };
+    let timer;
+    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej({ code: 'timeout' }), SAVE_TIMEOUT); });
+    let record;
     try {
-      await saving;
+      record = await Promise.race([window.Cloud.change(id, build), timeout]);
     } catch (err) {
-      console.error('Cloud save failed', err);
-      toast(err && err.code === 'timeout'
-        ? 'Couldn\'t reach the cloud — not saved. Check your connection and try again.'
-        : 'Not saved — cloud error (' + ((err && (err.code || err.message)) || 'unknown') + '). Try again.');
+      saveFailed(id, err);
       return null;
-    } finally { saving = null; }
-    if (status && form.elements['status']) form.elements['status'].value = status;
-    setRecords([record, ...loadRecords().filter(r => r.id !== record.id)]);
+    } finally { clearTimeout(timer); }
+    const listed = loadRecords().find(r => r.id === id);
+    const latest = listed && (listed.rev || 0) > record.rev ? listed : record;
+    if (listed) setRecords(loadRecords().map(r => r.id === id ? latest : r));
+    else setRecords([latest, ...loadRecords()]);
+    if (state.editingId === id) {
+      if (from && isStage()) {
+        if (status) { formMode = status; form.elements['status'].value = status; }
+        absorb(latest, mine);
+      } else if (!from) base = clone(latest);
+    }
     return record;
+  }
+
+  function saveFailed(id, err) {
+    const code = (err && err.code) || (err && err.message) || 'unknown';
+    console.error('Cloud save failed', err);
+    const isOpen = state.editingId === id;
+    if (code === 'deleted') { if (isOpen) closeDeleted(); return; }
+    canRetry = code !== 'moved' && code !== 'too-large';
+    if (code === 'moved') { if (isOpen) reloadOpenForm(id); return; }
+    toast(code === 'too-large' ? 'Not saved — this form is too large for the cloud. Remove a photo and try again.'
+      : code === 'timeout' ? 'Couldn\'t reach the cloud — not saved. Check your connection and try again.'
+      : 'Not saved — cloud error (' + code + '). Try again.');
+  }
+
+  // Bring another phone's changes into the open form, leaving alone anything
+  // edited here that isn't saved yet. `sent` is what this phone just saved.
+  function absorb(rec, sent) {
+    if (!base || !isStage()) return;
+    const old = base;
+    const mine = collect();
+    const formShown = currentTab === 'form' && !$('#viewForm').hidden;
+    const untouched = (part, k) => {
+      const v = mine[part][k] || '';
+      const was = (old[part] || {})[k] || '';
+      const saved = sent && (sent[part][k] || '');
+      return sent && saved !== was ? v === saved : v === was;
+    };
+    let changed = false;
+    base = clone(rec);
+    changedKeys(mine.fields, rec.fields).forEach(k => {
+      if (k === 'status' || !untouched('fields', k)) return;
+      setField(k, (rec.fields || {})[k] || '');
+      changed = true;
+    });
+    changedKeys(mine.signatures, rec.signatures).forEach(k => {
+      if (!untouched('signatures', k)) return;
+      if ((rec.signatures || {})[k]) state.signatures[k] = rec.signatures[k];
+      else delete state.signatures[k];
+      changed = true;
+    });
+    const docs = mergeList(rec.receipts, sent ? sent.receipts : old.receipts, mine.receipts);
+    if (docs.join() !== mine.receipts.join()) { state.receipts = docs; changed = true; }
+
+    const st = rec.status || 'withdrawal';
+    if (st !== formMode) {                              // someone moved it on
+      if (formShown && !autoSaveTimer && sigModal.hidden) reloadOpenForm(rec.id);
+      return;
+    }
+    if (changed) {
+      renderSignatures();
+      renderReceipts();
+      updateConditionals();
+      if (formShown) { const y = window.scrollY; showDetails(); window.scrollTo(0, y); }
+    }
+  }
+
+  function setField(name, value) {
+    const el = form.elements[name];
+    if (!el) return;
+    if (name === 'foType') setFoTypes(value);
+    else if (el instanceof RadioNodeList || el.type === 'radio') setRadio(name, value);
+    else if (el.type === 'checkbox') el.checked = value === 'on';
+    else el.value = value;
+  }
+
+  // The open form moved to another step on another phone: show it as it is now.
+  async function reloadOpenForm(id) {
+    const token = openToken;
+    try {
+      const rec = await window.Cloud.get(id);
+      if (token !== openToken || state.editingId !== id) return;
+      if (!rec) { closeDeleted(); return; }
+      setRecords(loadRecords().map(r => r.id === id ? rec : r));
+      dropPendingSave();
+      if (currentTab !== 'form') return;
+      openStage(id, rec);
+      toast('Updated on another phone — now ' + (STATUS_LABEL[rec.status] || rec.status));
+    } catch (err) {
+      console.error('Reload failed', err);
+      toast('This form was changed on another phone. Reopen it from the Queue.');
+    }
+  }
+
+  function closeDeleted() {
+    const shown = currentTab === 'form';
+    dropPendingSave();
+    newForm();
+    if (shown) { switchTab('queue'); toast('This transaction was deleted'); }
   }
 
   /* ---------- Required-field validation ---------- */
   // Required fields for the current stage → [{ label, sel }] for anything missing.
+  // Everything required up to and including the current step, so changes
+  // made through Edit (amount cleared, type changed, signature removed) are
+  // caught before the form moves on. Each item names the step it belongs to.
   function missingRequired() {
     const f = collect().fields;
     const miss = [];
-    const need = (ok, label, sel) => { if (!ok) miss.push({ label, sel }); };
+    let step = '';
+    const need = (ok, label, sel) => { if (!ok) miss.push({ label, sel, step }); };
     const filled = v => !!(v && String(v).trim());
     const positive = v => filled(v) && parseFloat(v) > 0;
+    const isCA = radioVal('txnType') === 'Cash Advance';
+    const upTo = st => formMode === 'create' ? st === 'create' : (st === 'create' || reached(st));
 
-    if (formMode === 'create') {
+    if (upTo('create')) {
+      step = 'create';
       need(filled(f.txnType), 'Transaction type', '#detailsStep');
       need(filled(f.category), 'Category', '#detailsStep');
       if (radioVal('category') === 'Fast Offering')
@@ -598,7 +775,9 @@
       const same = $('#requestorSame') && $('#requestorSame').checked;
       if (!same) need(filled(f.requestorName), 'Requestor name', '#requestorName');
       need(!!state.signatures.requestor, 'Requestor signature', '.sigpad[data-sig="requestor"]');
-    } else if (formMode === 'acknowledgement') {
+    }
+    if (upTo('acknowledgement')) {
+      step = 'acknowledgement';
       const kind = ackKind().sig;
       if (kind === 'reimburse') need(filled(f.reimburseName), 'Recipient name', '#reimburseName');
       else if (kind === 'caReceive') need(filled(f.caReceiveName), 'Recipient name', '#caReceiveName');
@@ -606,18 +785,34 @@
       need(!!state.signatures[kind], 'Acknowledgement signature', `.sigpad[data-sig="${kind}"]`);
       if (kind !== 'foMember' && needsFoMember())
         need(!!state.signatures.foMember, 'Signature of member receiving assistance', '.sigpad[data-sig="foMember"]');
-    } else if (formMode === 'documents') {
-      need(state.receipts.length > 0, 'At least one document', '#receiptsCard');
-    } else if (formMode === 'approval') {
-      need(!!state.signatures.approver1, '1st approver signature', '#btnApprover1');
-      need(!!state.signatures.approver2, '2nd approver signature', '#btnApprover2');
     }
-    // The Bishop can't approve a reimbursement / cash advance he is receiving.
-    if (isSelfApprovalCase()) {
-      if (formMode === 'approval' && isBishopName(f.approver1Name)) need(false, '1st approver other than the Bishop', '#btnApprover1');
-      if (formMode === 'approval' && isBishopName(f.approver2Name)) need(false, '2nd approver other than the Bishop', '#btnApprover2');
-      if (state.signatures.caBishop && bishopBlockedFor('caBishop'))
-        need(false, 'Counselor name for Bishop/President sign-off', '#caBishopName');
+    if (upTo('documents') && isCA) {
+      step = 'documents';
+      need(state.receipts.length > 0, 'At least one document', '#receiptsCard');
+      if ($('#withExcess') && $('#withExcess').checked) {
+        const spent = parseFloat(f.caSpent), amt = parseFloat(f.amount) || 0;
+        need(filled(f.caSpent) && spent >= 0 && spent <= amt, 'Amount spent (0 up to the amount received)', '[name="caSpent"]');
+        need(filled(f.caReturnName), 'Person returning excess cash', '#caReturnName');
+        need(!!state.signatures.caReturn, 'Signature of person returning excess', '.sigpad[data-sig="caReturn"]');
+        need(filled(f.caBishopName), 'Bishop/President name', '#caBishopName');
+        need(!!state.signatures.caBishop, 'Bishop/President signature', '.sigpad[data-sig="caBishop"]');
+      }
+    }
+    if (upTo('approval') && formMode !== 'acknowledgement' && formMode !== 'documents' && formMode !== 'withdrawal') {
+      step = 'approval';
+      need(!!state.signatures.approver1 && filled(f.approver1Name), '1st approver signature', '#btnApprover1');
+      need(!!state.signatures.approver2 && filled(f.approver2Name), '2nd approver signature', '#btnApprover2');
+      if (filled(f.approver1Name) && f.approver1Name === f.approver2Name)
+        need(false, 'Two different approvers', '#btnApprover2');
+      // The Bishop can't approve a reimbursement / cash advance he is receiving.
+      if (isSelfApprovalCase()) {
+        if (isBishopName(f.approver1Name)) need(false, '1st approver other than the Bishop', '#btnApprover1');
+        if (isBishopName(f.approver2Name)) need(false, '2nd approver other than the Bishop', '#btnApprover2');
+      }
+    }
+    if (isSelfApprovalCase() && state.signatures.caBishop && bishopBlockedFor('caBishop')) {
+      step = 'documents';
+      need(false, 'Counselor name for Bishop/President sign-off', '#caBishopName');
     }
     return miss;
   }
@@ -629,6 +824,10 @@
     clearInvalid();
     const miss = missingRequired();
     if (!miss.length) return true;
+    if (isStage() && !editAll && miss.some(m => m.step !== formMode)) {
+      editAll = true;              // show the earlier step that needs fixing
+      showDetails();
+    }
     miss.forEach(m => { const el = $(m.sel); if (el) el.classList.add('is-invalid'); });
     const first = $(miss[0].sel);
     if (first && first.scrollIntoView) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -637,21 +836,34 @@
   }
 
   // Create → submit a new request (enters the "For Withdrawal" queue).
+  let busy = false;   // a submit / step change is in progress
   async function submitRequest() {
+    if (busy) return;
+    busy = true;
+    try { await doSubmitRequest(); } finally { busy = false; }
+  }
+  async function doSubmitRequest() {
     if (!validateStage()) return;
+    const token = openToken;
     if (!await ensureTxnNo()) return;
     if (!await persist('withdrawal')) return;
     toast('Sent for withdrawal');
+    if (token !== openToken) return;                  // already on another form
     newForm();
     switchTab('queue');
   }
 
   async function advanceStage(newStatus, msg) {
-    if (!await persist(newStatus)) return;
+    if (busy) return;
+    busy = true;
+    const token = openToken;
+    try { if (!await persist(newStatus)) return; } finally { busy = false; }
     toast(msg);
+    if (token !== openToken) return;                  // already on another form
+    dropPendingSave();
     switchTab('queue');
   }
-  function markWithdrawn() { advanceStage('acknowledgement', 'Marked as withdrawn'); }
+  function markWithdrawn() { if (validateStage()) advanceStage('acknowledgement', 'Marked as withdrawn'); }
   function confirmAck() {
     if (!validateStage()) return;
     // Cash advances (money given out) must upload receipts before approval.
@@ -666,14 +878,14 @@
     if (!validateStage()) return;
     advanceStage('recording', 'Approved — for recording');
   }
-  function markRecorded() { advanceStage('done', 'Recorded'); }
+  function markRecorded() { if (validateStage()) advanceStage('done', 'Recorded'); }
 
   // Open a record at its current workflow stage.
-  function openStage(id) {
-    const rec = loadRecords().find(r => r.id === id);
+  function openStage(id, rec = loadRecords().find(r => r.id === id)) {
     if (!rec) return;
     applyRecord(rec);
     state.editingId = id;
+    base = clone(rec);
     editAll = false;
     const st = rec.status || 'withdrawal';
     if (form.elements['status']) form.elements['status'].value = st;
@@ -709,28 +921,25 @@
 
   // Approver flow: pick a name (if needed) → capture signature.
   async function startApprover(which) {
+    // Never offer the person already signed as the other approver.
+    const other = form.elements[which === 1 ? 'approver2Name' : 'approver1Name'].value;
+    const notOther = list => list.filter(n => n !== other);
     let name;
     if (which === 1) {
       name = isSelfApprovalCase()
-        ? await openChoice('Choose 1st approver', COUNSELORS)
+        ? await openChoice('Choose 1st approver', notOther(COUNSELORS))
         : BISHOP;                                   // Bishop signs directly
     } else {
-      let opts;
-      if (isSelfApprovalCase()) {
-        const a1 = form.elements['approver1Name'].value;
-        opts = COUNSELORS.filter(n => n !== a1).concat([EXTRA_APPROVER]);
-      } else {
-        opts = COUNSELORS;
-      }
-      name = await openChoice('Choose 2nd approver', opts);
+      const opts = isSelfApprovalCase() ? COUNSELORS.concat([EXTRA_APPROVER]) : COUNSELORS;
+      name = await openChoice('Choose 2nd approver', notOther(opts));
     }
     if (!name) return;                              // cancelled
     const key = which === 1 ? 'approver1' : 'approver2';
-    form.elements[key + 'Name'].value = name;
-    updateApproverButtons();
-    saveDraft();
+    // The name is recorded only when this person actually signs (Done).
+    pendingApprover = { key, name };
     openSigModal(key);
   }
+  let pendingApprover = null;
 
   // Promise-based choice modal
   function openChoice(title, options) {
@@ -782,6 +991,18 @@
     else showDetails();
   }
 
+  // A new request with something in it that hasn't been submitted.
+  function hasUnsent() {
+    if (isStage() || editStage) return false;
+    const f = collect().fields;
+    return !!(f.amount || f.payee || f.purpose || state.receipts.length || Object.keys(state.signatures).length);
+  }
+  function okToLeave() {
+    return currentTab !== 'form' || busy || !hasUnsent()
+      || confirm('This request hasn\'t been submitted. Leave and lose it?');
+  }
+  function startNew() { if (okToLeave()) { newForm(); switchTab('form'); } }
+
   function newForm() {
     pendingShareId = null;
     setRecordURL(null);
@@ -802,6 +1023,8 @@
       const key = pad.dataset.sig;
       if (e.target.closest('.sigpad__clear')) {
         delete state.signatures[key];
+        const dn = SIG_DATE[key];
+        if (dn && form.elements[dn]) form.elements[dn].value = '';
         renderSignatures();
         renderStageActions();
         saveDraft();
@@ -856,6 +1079,7 @@
   }
   function closeSigModal() {
     sigModal.hidden = true;
+    pendingApprover = null;
     state.activeSig = null;
   }
   // Done turns solid once there's a signature (drawn or already saved).
@@ -881,17 +1105,8 @@
     sigCtx.clearRect(0, 0, sigW, sigH);
     sigDirty = false;
     updateSigDone();
-    const existing = state.signatures[state.activeSig];
-    if (existing) {
-      const img = new Image();
-      img.onload = () => {
-        // fit existing signature within the pad, centered
-        const r = Math.min(sigW / img.width, sigH / img.height, 1);
-        const w = img.width * r, h = img.height * r;
-        sigCtx.drawImage(img, (sigW - w) / 2, (sigH - h) / 2, w, h);
-      };
-      img.src = existing;
-    }
+    // Always start blank: drawing over a saved signature merged the strokes.
+    // Done without drawing keeps the saved one.
   }
 
   function sigPos(e) {
@@ -1041,7 +1256,7 @@
     state.receipts.forEach((src, i) => {
       const el = document.createElement('div');
       el.className = 'receipt';
-      el.innerHTML = `<img src="${src}" alt="Receipt ${i + 1}" data-i="${i}"><button type="button" class="receipt__del" data-i="${i}" aria-label="Remove">✕</button>`;
+      el.innerHTML = `<img src="${safeImg(src)}" alt="Receipt ${i + 1}" data-i="${i}"><button type="button" class="receipt__del" data-i="${i}" aria-label="Remove">✕</button>`;
       grid.appendChild(el);
     });
     if (formMode === 'documents') renderStageActions();  // enable/disable Submit documents
@@ -1053,21 +1268,41 @@
      ================================================================ */
   // A form already in the cloud saves each change (signatures, photos, fields)
   // straight to the cloud. A new request is only saved when it's submitted.
-  let autoSaveTimer;
-  function saveDraft() {
+  let autoSaveTimer = null;
+  function saveDraft(delay = 1500) {
     clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
     if (isStage()) renderStageSummary();             // keep the header in step with edits
-    if (!state.editingId || formMode === 'create' || formMode === 'wizard') return;
-    const id = state.editingId;
-    autoSaveTimer = setTimeout(() => {
-      if (state.editingId === id) persist(undefined, { quiet: true });
-    }, 1500);
+    if (!state.editingId || !isStage()) return;
+    autoSaveTimer = setTimeout(autoSave, delay);
+  }
+  async function autoSave() {
+    if (saves) { autoSaveTimer = setTimeout(autoSave, 300); return; }
+    autoSaveTimer = null;
+    const token = openToken;
+    // The other approver may have signed on another phone: finish the step.
+    const saved = await persist();
+    if (token !== openToken) return;
+    if (saved) finishApproval();
+    else if (canRetry && !autoSaveTimer) autoSaveTimer = setTimeout(autoSave, 10000);
+  }
+  // Save a pending edit now, before the form is replaced or the app is hidden.
+  function flushAutoSave() {
+    if (autoSaveTimer) persist(undefined, { quiet: true, flush: true });
+  }
+  function dropPendingSave() { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
+  function finishApproval() {
+    if (formMode === 'approval' && bothApproversSigned() && sigModal.hidden) markApproved();
   }
 
   /* ================================================================
      Reset / new
      ================================================================ */
   function resetForm(toastMsg = true) {
+    flushAutoSave();
+    clearTimeout(advanceTimer);
+    openToken++;
+    base = null;
     form.reset();                 // no radio defaults — the wizard requires a choice
     // reset() leaves hidden inputs alone (setting their value moves the
     // default too), so clear them or they leak into the next form: status,
@@ -1080,8 +1315,8 @@
     renderReceipts();
     updateConditionals();
     computeExcess();
-    clearTimeout(autoSaveTimer);
     editAll = false;
+    editStage = null;
     if (toastMsg) toast('New form');
   }
 
@@ -1090,7 +1325,7 @@
      ================================================================ */
   function queueCard(r) {
     const f = r.fields || {};
-    const amt = f.amount ? '₱' + Number(f.amount).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '—';
+    const amt = money(f.amount) ? '₱' + money(f.amount) : '—';
     const date = f.activityDate || (r.createdAt ? r.createdAt.slice(0, 10) : '');
     const card = document.createElement('div');
     card.className = 'hcard';
@@ -1105,7 +1340,7 @@
         ${f.txnNo ? `<div class="hcard__txnno">${escapeHtml(f.txnNo)}</div>` : ''}
         <div class="hcard__meta">${escapeHtml([f.txnType, f.category, date].filter(Boolean).join(' · '))}</div>
         ${f.purpose ? `<div class="hcard__meta">${escapeHtml(f.purpose)}</div>` : ''}
-        ${isAdmin ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button></div>` : ''}
+        ${isAdmin ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button></div>` : ''}
       </div>
       <span class="hcard__chev">›</span>`;
     return card;
@@ -1127,7 +1362,7 @@
       let totalHtml = '';
       if (st === 'withdrawal' && items.length) {
         const total = items.reduce((sum, r) => sum + (parseFloat(r.fields && r.fields.amount) || 0), 0);
-        totalHtml = `<span class="queue-total">₱${total.toLocaleString(undefined, { minimumFractionDigits: 2 })} to withdraw</span>`;
+        totalHtml = `<span class="queue-total">₱${money(total)} to withdraw</span>`;
       }
       sec.innerHTML = `<div class="queue-head">${STATUS_LABEL[st]} <span class="queue-count">${items.length}</span>${totalHtml}</div>`;
       const list = document.createElement('div');
@@ -1165,12 +1400,12 @@
 
     filtered.forEach(r => {
       const f = r.fields || {};
-      const amt = f.amount ? '₱' + Number(f.amount).toLocaleString(undefined, { minimumFractionDigits: 2 }) : '—';
+      const amt = money(f.amount) ? '₱' + money(f.amount) : '—';
       const date = f.activityDate || (r.createdAt ? r.createdAt.slice(0, 10) : '');
       const docs = (r.receipts || []);
       const docThumbs = docs.length
         ? `<div class="hcard__docs">${docs.map((src, i) =>
-            `<button type="button" class="hdoc" data-act="doc" data-id="${r.id}" data-i="${i}"><img src="${src}" alt="Document ${i + 1}"></button>`
+            `<button type="button" class="hdoc" data-act="doc" data-id="${escapeHtml(r.id)}" data-i="${i}"><img src="${safeImg(src)}" alt="Document ${i + 1}"></button>`
           ).join('')}</div>`
         : '';
       const card = document.createElement('div');
@@ -1191,10 +1426,10 @@
           </div>
           ${docThumbs}
           <div class="hcard__actions">
-            <button class="linkbtn" data-act="open" data-id="${r.id}">Open</button>
-            <button class="linkbtn" data-act="preview" data-id="${r.id}">Preview</button>
-            <button class="linkbtn" data-act="dup" data-id="${r.id}">Duplicate</button>
-            ${isAdmin ? `<button class="linkbtn linkbtn--danger" data-act="del" data-id="${r.id}">Delete</button>` : ''}
+            <button class="linkbtn" data-act="open" data-id="${escapeHtml(r.id)}">Open</button>
+            <button class="linkbtn" data-act="preview" data-id="${escapeHtml(r.id)}">Preview</button>
+            <button class="linkbtn" data-act="dup" data-id="${escapeHtml(r.id)}">Duplicate</button>
+            ${isAdmin ? `<button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button>` : ''}
           </div>
         </div>`;
       list.appendChild(card);
@@ -1221,6 +1456,8 @@
       case 'preview':
         applyRecord(rec);
         state.editingId = id;
+        base = clone(rec);
+        formMode = rec.status || 'withdrawal';
         showPreview();
         break;
       case 'dup': {
@@ -1253,6 +1490,7 @@
     if (!isAdmin) { toast('Only an admin can delete transactions'); return; }
     if (!confirm('Delete this form?')) return;
     if (!cloudReady()) { toast('Not connected to the cloud — nothing was deleted.'); return; }
+    if (state.editingId === id) { dropPendingSave(); newForm(); }
     window.Cloud.remove(id).then(() => {
       setRecords(loadRecords().filter(r => r.id !== id));
       refreshCurrentView();
@@ -1269,7 +1507,12 @@
   let currentTab = 'form';
   function switchTab(tab) {
     currentTab = tab;
-    if (tab !== 'form') { pendingShareId = null; setRecordURL(null); }
+    if (tab !== 'form') {
+      pendingShareId = null; setRecordURL(null);
+      // Leaving a half-changed answer: go back to the step, not to a new form.
+      clearTimeout(advanceTimer);
+      if (formMode === 'wizard' && editStage) { formMode = editStage; editStage = null; saveDraft(0); }
+    }
     $('#viewForm').hidden = tab !== 'form';
     $('#viewQueue').hidden = tab !== 'queue';
     $('#viewHistory').hidden = tab !== 'history';
@@ -1299,6 +1542,7 @@
     $('#btnBack').hidden = false;
     $('#btnNew').hidden = true;
     $('#btnShare').hidden = false;
+    fitText($('#previewMount'));
     $('#topbarTitle').textContent = 'Preview';
     window.scrollTo(0, 0);
   }
@@ -1308,7 +1552,10 @@
   /* ================================================================
      Preview / printable PAF replica
      ================================================================ */
-  function money(v) { return v ? Number(v).toLocaleString(undefined, { minimumFractionDigits: 2 }) : ''; }
+  function money(v) {
+    if (v == null || v === '' || !isFinite(v)) return '';
+    return Number(v).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
   function fmtDate(v) { return v || ''; }
 
   /* Overlay coordinate system — base is the form image: 1260 × 1100 px.
@@ -1324,18 +1571,43 @@
     const cls = 'pf-t' + (opt.bold ? ' pf-b' : '') + (opt.sm ? ' pf-sm' : '');
     const w = opt.w ? `max-width:${px(opt.w)}%;` : '';
     const align = opt.center ? 'text-align:center;transform:translateX(-50%);' : '';
-    return `<span class="${cls}" style="left:${px(x)}%;top:${py(y)}%;${w}${align}">${escapeHtml(text)}</span>`;
+    const fit = opt.h ? ` data-h="${opt.h}" data-y="${y - (opt.up || 0)}"` : '';
+    return `<span class="${cls}"${fit} style="left:${px(x)}%;top:${py(y)}%;${w}${align}">${escapeHtml(text)}</span>`;
   }
   // Checkbox ✕ centred on (cx,cy)
   function K(cx, cy, on) {
     return on ? `<span class="pf-x" style="left:${px(cx)}%;top:${py(cy)}%">✕</span>` : '';
   }
+  // Shrink text that is taller than its space on the form (long names, long
+  // purposes) so it never runs over the printed labels.
+  function fitText(root) {
+    const sheet = root.querySelector('.paf-fill');
+    const unit = sheet ? sheet.getBoundingClientRect().width / BW : 0;
+    if (!unit) return;
+    root.querySelectorAll('.pf-t[data-h]').forEach(el => {
+      const max = +el.dataset.h * unit;
+      if (el.getBoundingClientRect().height <= max) return;
+      // Text that needs shrinking may start a little higher (opt.up).
+      el.style.top = py(+el.dataset.y) + '%';
+      el.style.lineHeight = '1.15';
+      let size = parseFloat(getComputedStyle(el).fontSize) / (BW * unit) * 100;
+      while (el.getBoundingClientRect().height > max && size > 0.6) {
+        size -= 0.05;
+        el.style.fontSize = size.toFixed(2) + 'cqw';
+      }
+      if (el.getBoundingClientRect().height > max) {   // can't shrink further
+        el.style.maxHeight = py(+el.dataset.h) + '%';
+        el.style.overflow = 'hidden';
+      }
+    });
+  }
+
   // Signature image resting on a line: box (x,y,w,h) in base px
   function S(key, x, y, w, h) {
     const d = state.signatures[key];
     if (!d) return '';
     return `<span class="pf-sig" style="left:${px(x)}%;top:${py(y)}%;width:${px(w)}%;height:${py(h)}%">
-      <img src="${d}" alt="signature"></span>`;
+      <img src="${safeImg(d)}" alt="signature"></span>`;
   }
 
   function buildPreviewHTML(rec) {
@@ -1354,13 +1626,13 @@
     o += T(905, 236, f.amount ? '₱' + money(f.amount) : '', { bold: true });
 
     // --- payee + category ---
-    o += T(40, 296, f.payee, { bold: true, w: 540 });
+    o += T(40, 296, f.payee, { bold: true, w: 540, h: 29, up: 3 });
     o += K(618, 301, f.category === 'Budget');
     o += K(725, 301, f.category === 'Fast Offering');
     o += K(861, 301, f.category === 'Other');
 
     // --- purpose ---
-    o += T(40, 356, f.purpose, { w: 545, sm: true });
+    o += T(40, 356, f.purpose, { w: 545, h: 120, sm: true });
 
     // --- fast offering ---
     if (isFO) {
@@ -1370,48 +1642,48 @@
       o += K(791, 396, foSet.includes('Short-Term Shelter (Housing)'));
       o += K(1012, 396, foSet.includes('Utilities'));
       o += K(1099, 397, foSet.includes('Other'));
-      o += T(730, 421, f.foRecipient, { w: 300 });
+      o += T(730, 421, f.foRecipient, { w: 300, h: 28, up: 7 });
       o += T(1050, 421, f.foMRN, { w: 170 });
       o += S('foMember', 725, 452, 360, 40);
     }
 
     // --- requestor ---
-    o += T(45, 516, f.requestorName, { sm: true, w: 200 });
+    o += T(45, 516, f.requestorName, { sm: true, w: 200, h: 38 });
     o += S('requestor', 250, 508, 170, 44);
     o += T(485, 510, fmtDate(f.requestorDate));
 
     // --- approvers ---
-    o += T(45, 608, f.approver1Name, { sm: true, w: 200 });
+    o += T(45, 608, f.approver1Name, { sm: true, w: 200, h: 38 });
     o += S('approver1', 250, 600, 170, 44);
-    o += T(485, 624, fmtDate(f.approver1Date));
-    o += T(615, 608, f.approver2Name, { sm: true, w: 200 });
+    o += T(485, 612, fmtDate(f.approver1Date));
+    o += T(615, 608, f.approver2Name, { sm: true, w: 200, h: 38 });
     o += S('approver2', 820, 600, 170, 44);
-    o += T(1050, 624, fmtDate(f.approver2Date));
+    o += T(1050, 612, fmtDate(f.approver2Date));
 
     // --- reimbursement / generic acknowledgement (uses the reimbursement line) ---
     if (f.txnType === 'Reimbursement') {
-      o += T(44, 714, f.reimburseName, { sm: true, w: 200 });
+      o += T(44, 714, f.reimburseName, { sm: true, w: 200, h: 28 });
       o += S('reimburse', 250, 698, 320, 38);
       o += T(615, 712, fmtDate(f.reimburseDate));
-    } else if (rec.signatures && rec.signatures.acknowledge) {
-      o += T(44, 714, f.ackName, { sm: true, w: 200 });
+    } else if (f.txnType === 'Swipe' && !isFO && rec.signatures && rec.signatures.acknowledge) {
+      o += T(44, 714, f.ackName, { sm: true, w: 200, h: 28 });
       o += S('acknowledge', 250, 698, 320, 38);
       o += T(615, 712, fmtDate(f.ackDate));
     }
 
     // --- cash advance ---
     if (f.txnType === 'Cash Advance') {
-      o += T(44, 836, f.caReceiveName, { sm: true, w: 175 });
+      o += T(44, 836, f.caReceiveName, { sm: true, w: 175, h: 30, up: 11 });
       o += S('caReceive', 225, 820, 195, 38);
       o += T(470, 806, fmtDate(f.caReceiveDate), { sm: true });
       o += T(1018, 822, money(f.amount), { bold: true });
       // excess-cash rows only when the transaction has excess cash
       if (f.withExcess === 'on') {
-        o += T(44, 896, f.caReturnName, { sm: true, w: 175 });
+        o += T(44, 896, f.caReturnName, { sm: true, w: 175, h: 30, up: 11 });
         o += S('caReturn', 225, 880, 195, 38);
         o += T(470, 866, fmtDate(f.caReturnDate), { sm: true });
         o += T(1018, 884, money(f.caSpent), { bold: true });
-        o += T(44, 956, f.caBishopName, { sm: true, w: 175 });
+        o += T(44, 956, f.caBishopName, { sm: true, w: 175, h: 30, up: 11 });
         o += S('caBishop', 225, 940, 195, 38);
         o += T(470, 926, fmtDate(f.caBishopDate), { sm: true });
         o += T(1018, 946, money(f.caExcess), { bold: true });
@@ -1564,7 +1836,7 @@
   function closeDocViewer() { $('#docModal').hidden = true; docState.list = []; }
   function renderDocView() {
     const src = docState.list[docState.idx];
-    $('#docView').innerHTML = src ? `<img src="${src}" alt="Document ${docState.idx + 1}">` : '';
+    $('#docView').innerHTML = src ? `<img src="${safeImg(src)}" alt="Document ${docState.idx + 1}">` : '';
     $('#docModalTitle').textContent = `Document ${docState.idx + 1} of ${docState.list.length}`;
     const multi = docState.list.length > 1;
     $('#docPrev').hidden = !multi;
@@ -1653,6 +1925,7 @@
   // Resolves once Firebase is ready; rejects if it can't load.
   function waitForCloud() {
     if (cloudReady()) return Promise.resolve();
+    if (window.Cloud && window.Cloud.failed) return Promise.reject({ code: 'unavailable' });
     return new Promise((resolve, reject) => {
       window.addEventListener('cloud-ready', resolve, { once: true });
       window.addEventListener('cloud-failed', () => reject({ code: 'unavailable' }), { once: true });
@@ -1664,7 +1937,7 @@
   async function fetchRecord(id) {
     try {
       await waitForCloud();
-      const rec = await window.Cloud.get(id);
+      const rec = id.startsWith('_') ? null : await window.Cloud.get(id);
       if (pendingShareId !== id) return;              // opened meanwhile, or user moved on
       if (!rec) {
         pendingShareId = null;
@@ -1700,11 +1973,13 @@
     try {
       const data = JSON.parse(b64DecodeUnicode(fromUrlSafe(m[1])));
       if (data && data.fields) {
-        applyRecord({ fields: data.fields, signatures: data.signatures || {}, receipts: data.receipts || [] });
-        state.editingId = null;
-        const st = data.fields.status;
-        formMode = (st && st !== 'create') ? st : 'create';
-        if (form.elements['status']) form.elements['status'].value = st || '';
+        // Always a new, unsent request: a link can't bring its own number,
+        // step or approvals.
+        const fields = { ...data.fields };
+        ['status', 'txnNo', 'txnSeq', ...DUP_CLEAR.filter(k => k !== 'requestorDate')].forEach(k => delete fields[k]);
+        const sig = safeImg((data.signatures || {}).requestor || '');
+        applyRecord({ fields, signatures: sig ? { requestor: sig } : {} });
+        formMode = 'create';
         history.replaceState(null, '', location.pathname + location.search);  // don't re-import on refresh
         toast('Shared transaction loaded');
         return true;
@@ -1781,7 +2056,17 @@
       { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
     ));
   }
-  function todayISO() { return new Date().toISOString().slice(0, 10); }
+  // Today's date in the phone's own timezone (toISOString is UTC, a day early
+  // in the Philippines before 8 AM).
+  // Only inline image data may be used as an image source (records and links
+  // can be written by anyone, so never trust them in HTML).
+  function safeImg(u) {
+    return /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : '';
+  }
+  function todayISO() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
 
   let toastTimer;
   function toast(msg) {
@@ -1822,6 +2107,16 @@
       saveDraft();
     });
 
+    // Tapping the answer that's already chosen fires no change event: move on.
+    WIZ_NAMES.filter(n => n !== 'foType').forEach(n => $$(`input[name="${n}"]`, form).forEach(el => {
+      let was = false;
+      const opt = el.closest('label') || el;
+      opt.addEventListener('pointerdown', () => { was = el.checked; });
+      el.addEventListener('click', () => {
+        if (was && formMode === 'wizard') { was = false; clearTimeout(advanceTimer); advanceTimer = setTimeout(resumeStage, 150); }
+      });
+    }));
+
     // foType (multi-select) → Continue advances to details
     $('#foContinue').addEventListener('click', () => {
       if (answered('foType')) showDetails();
@@ -1844,6 +2139,7 @@
     $('#btnMarkWithdrawn').addEventListener('click', markWithdrawn);
     $('#btnConfirmAck').addEventListener('click', confirmAck);
     $('#btnMarkRecorded').addEventListener('click', markRecorded);
+    $('#btnFinishApproval').addEventListener('click', markApproved);
     $('#btnSubmitDocs').addEventListener('click', submitDocs);
 
     // Approver buttons -> choose (if needed) then sign
@@ -1904,24 +2200,27 @@
     $('#sigClear').addEventListener('click', () => { setupCanvas(); sigDirty = false; });
     $('#sigDone').addEventListener('click', () => {
       const key = state.activeSig;
-      if (sigDirty) {
-        const data = trimmedSignature();
-        if (data) {
-          state.signatures[key] = data;
-          // auto-fill the matching date field once a signature is added
-          const dn = SIG_DATE[key];
-          if (dn && form.elements[dn] && !form.elements[dn].value) {
-            form.elements[dn].value = todayISO();
-          }
-        }
+      const pa = pendingApprover && pendingApprover.key === key ? pendingApprover : null;
+      pendingApprover = null;
+      const data = sigDirty ? trimmedSignature() : null;
+      if (data) {
+        state.signatures[key] = data;
+        if (pa) form.elements[key + 'Name'].value = pa.name;
+        // a new signature is dated today
+        const dn = SIG_DATE[key];
+        if (dn && form.elements[dn]) form.elements[dn].value = todayISO();
+      } else if (pa && pa.name !== form.elements[key + 'Name'].value) {
+        // chose a different approver but didn't sign: nothing changes
+        toast('Not signed — ' + pa.name + ' needs to sign');
       }
       renderSignatures();
       updateApproverButtons();
       renderStageActions();
       saveDraft();
       closeSigModal();
+      if (data) saveDraft(0);                         // don't risk losing a signature
       // Both approvers signed → auto-advance to recording.
-      if (formMode === 'approval' && bothApproversSigned()) markApproved();
+      finishApproval();
     });
     $$('#sigModal [data-close]').forEach(el => el.addEventListener('click', closeSigModal));
 
@@ -1955,13 +2254,22 @@
     $('#docPrev').addEventListener('click', () => { if (docState.idx > 0) { docState.idx--; renderDocView(); } });
     $('#docNext').addEventListener('click', () => { if (docState.idx < docState.list.length - 1) { docState.idx++; renderDocView(); } });
     $$('#docModal [data-close]').forEach(el => el.addEventListener('click', closeDocViewer));
-    $('#btnEditFromPreview').addEventListener('click', backFromPreview);
+    $('#btnEditFromPreview').addEventListener('click', () => {
+      if (!isStage()) { backFromPreview(); return; }
+      setRecordURL(state.editingId);
+      editAll = true;
+      switchTab('form');
+    });
     $('#btnBack').addEventListener('click', backFromPreview);
-    $('#btnNew').addEventListener('click', () => { newForm(); switchTab('form'); });
+    $('#btnNew').addEventListener('click', startNew);
+    window.addEventListener('beforeunload', e => { if (currentTab === 'form' && hasUnsent()) e.preventDefault(); });
+    // Phones can close a hidden app without warning: save right away.
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushAutoSave(); });
+    window.addEventListener('pagehide', flushAutoSave);
     $('#btnShare').addEventListener('click', shareTransaction);
 
     // tabs
-    $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+    $$('.tab').forEach(t => t.addEventListener('click', () => { if (okToLeave()) switchTab(t.dataset.tab); }));
     $('#btnEmptyNew').addEventListener('click', () => { newForm(); switchTab('form'); });
     $('#btnQueueNew').addEventListener('click', () => { newForm(); switchTab('form'); });
 
@@ -2059,18 +2367,33 @@
       if (!window.Cloud || !window.Cloud.enabled) return;
       window.Cloud.subscribe(recs => {
         setRecords(recs);                              // live cloud data
+        syncOpenForm();
         // A shared #id= link may have been waiting for the record to sync in.
         if (pendingShareId) {
           const rec = loadRecords().find(r => r.id === pendingShareId);
           if (rec) { const id = pendingShareId; pendingShareId = null; openStage(id); return; }
         }
         refreshCurrentView();                          // live-update queue/history
+      }, () => {
+        toast('Live updates stopped — reconnecting…');
+        setTimeout(start, 5000);
       });
     };
     if (cloudReady()) start();
     else window.addEventListener('cloud-ready', start, { once: true });
     window.addEventListener('cloud-failed', () =>
       toast('Can\'t connect to the cloud. Check your connection and reopen the app.'), { once: true });
+  }
+
+  // Keep the open form in step with the cloud (other phones' changes).
+  async function syncOpenForm() {
+    const id = state.editingId;
+    if (!base || !id || saves) return;                 // a save brings its own update
+    const rec = loadRecords().find(r => r.id === id);
+    if (rec) { if ((rec.rev || 0) >= (base.rev || 0)) absorb(rec); return; }
+    try {                                              // gone from the list: make sure
+      if (!await window.Cloud.get(id) && state.editingId === id) closeDeleted();
+    } catch {}
   }
 
   // Re-render whichever list view is showing (queue or history).
@@ -2088,7 +2411,7 @@
       && (currentTab === 'queue' || currentTab === 'history')
       && window.scrollY <= 0
       && sigModal.hidden && $('#docModal').hidden
-      && $('#versionModal').hidden && $('#choiceModal').hidden;
+      && $('#versionModal').hidden && $('#choiceModal').hidden && $('#adminModal').hidden;
   }
   function ptrReset() {
     const ind = $('#ptr');
@@ -2128,15 +2451,16 @@
     ind.style.opacity = '1';
     ind.style.transform = 'translateX(-50%) translateY(48px)';
     const started = Date.now();
+    let ok = false;
     try {
       if (window.Cloud && window.Cloud.enabled && window.Cloud.refresh) {
         const recs = await window.Cloud.refresh();
-        if (Array.isArray(recs)) setRecords(recs);
+        if (Array.isArray(recs)) { setRecords(recs); syncOpenForm(); ok = true; }
       }
     } catch (e) { console.error('Refresh failed', e); }
     refreshCurrentView();
     const wait = Math.max(0, 500 - (Date.now() - started));  // keep the spinner visible briefly
-    setTimeout(() => { ptrReset(); ptrBusy = false; toast('Refreshed'); }, wait);
+    setTimeout(() => { ptrReset(); ptrBusy = false; toast(ok ? 'Refreshed' : 'Couldn\'t refresh — check your connection'); }, wait);
   }
 
   // Show unexpected errors on screen so problems on a phone can be reported.
