@@ -77,6 +77,7 @@
     { v: 28, notes: 'Every open transaction has its own address (#id=…), so reloading or sharing it reopens the same form instead of the start page. Links load that one transaction directly instead of waiting for every form to download, so they no longer show "not found" on slow connections.' },
     { v: 29, notes: 'Admin login (bottom of History): only a logged-in admin sees Delete on transactions. The login lasts until the page is closed or reloaded.' },
     { v: 30, notes: 'Admins can delete transactions from the Queue as well as History. The admin login button is at the bottom of both tabs.' },
+    { v: 31, notes: 'Fixed details leaking between forms: starting a new request no longer carries over the previous form\'s transaction number, approver names and dates, or step. Duplicate copies only the request details (no signatures, receipt or approvals). The Bishop check for the 1st approver only runs at the approval step.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -289,11 +290,11 @@
     if (!isSelfApprovalCase()) return false;
     let voided = false;
     BISHOP_BLOCKED_SIGS.forEach(key => {
-      if (!state.signatures[key] || !isBishopName(sigName(key))) return;
+      if (!isBishopName(sigName(key))) return;
+      if (!state.signatures[key] && key === 'caBishop') return;   // typed name only: signing is blocked
       form.elements[key + 'Name'].value = '';
       if (form.elements[SIG_DATE[key]]) form.elements[SIG_DATE[key]].value = '';
-      delete state.signatures[key];
-      voided = true;
+      if (state.signatures[key]) { delete state.signatures[key]; voided = true; }
     });
     return voided;
   }
@@ -603,8 +604,8 @@
     }
     // The Bishop can't approve a reimbursement / cash advance he is receiving.
     if (isSelfApprovalCase()) {
-      if (isBishopName(f.approver1Name)) need(false, '1st approver other than the Bishop', '#btnApprover1');
-      if (isBishopName(f.approver2Name)) need(false, '2nd approver other than the Bishop', '#btnApprover2');
+      if (formMode === 'approval' && isBishopName(f.approver1Name)) need(false, '1st approver other than the Bishop', '#btnApprover1');
+      if (formMode === 'approval' && isBishopName(f.approver2Name)) need(false, '2nd approver other than the Bishop', '#btnApprover2');
       if (state.signatures.caBishop && bishopBlockedFor('caBishop'))
         need(false, 'Counselor name for Bishop/President sign-off', '#caBishopName');
     }
@@ -1058,6 +1059,10 @@
      ================================================================ */
   function resetForm(toastMsg = true) {
     form.reset();                 // no radio defaults — the wizard requires a choice
+    // reset() leaves hidden inputs alone (setting their value moves the
+    // default too), so clear them or they leak into the next form: status,
+    // transaction number, approver names and dates.
+    $$('input[type="hidden"]', form).forEach(el => { el.value = el.name === 'unit' ? 'Kalayaan Ward' : ''; });
     state.signatures = {};
     state.receipts = [];
     state.editingId = null;
@@ -1185,6 +1190,11 @@
     });
   }
 
+  // Fields a duplicated request must not inherit.
+  const DUP_CLEAR = ['requestorDate', 'reimburseName', 'reimburseDate', 'caReceiveName', 'caReceiveDate',
+    'withExcess', 'caSpent', 'caReturnName', 'caReturnDate', 'caBishopName', 'caBishopDate',
+    'ackName', 'ackDate', 'approver1Name', 'approver1Date', 'approver2Name', 'approver2Date'];
+
   function historyAction(act, id, idx) {
     const recs = loadRecords();
     const rec = recs.find(r => r.id === id);
@@ -1205,6 +1215,13 @@
       case 'dup': {
         applyRecord(rec);
         state.editingId = null;
+        // A copy is a fresh request: keep the details, drop every signature and
+        // anything filled in at later steps (receipt, approvals, dates).
+        state.signatures = {};
+        DUP_CLEAR.forEach(n => { const el = form.elements[n]; if (!el) return; if (el.type === 'checkbox') el.checked = false; else el.value = ''; });
+        renderSignatures();
+        updateConditionals();
+        computeExcess();
         if (form.elements['status']) form.elements['status'].value = '';
         if (form.elements['txnNo']) form.elements['txnNo'].value = '';
         if (form.elements['txnSeq']) form.elements['txnSeq'].value = '';
