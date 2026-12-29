@@ -81,6 +81,7 @@
     { v: 32, notes: 'Queue cards show the transaction number (e.g. PAF-0020) under the payee, as History does.' },
     { v: 33, notes: 'Transaction numbers come from a shared counter in the cloud, so two phones submitting at the same time (or before the list has loaded) can no longer get the same PAF number.' },
     { v: 34, notes: 'Large bug-fix release. Phones no longer erase each other\'s signatures or edits: each save sends only what changed, open forms update live, and deleted forms stay deleted. Moving a step checks everything before it. Also fixed: double submits, re-signing, approver mix-ups, dates before 8 AM, long text on the printed form, and unsafe links.' },
+    { v: 35, notes: 'Changing the amount or payee after an approver has signed removes the approval signatures and sends the form back For Approval. The app asks first, and Cancel puts the old value back.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -310,6 +311,7 @@
     return voided;
   }
   function checkBishopRule() {
+    if (approvalChangePending()) return;               // checked once it's confirmed
     if (!enforceBishopNotApprover()) return;
     renderSignatures();
     if (reached('recording')) { backToApproval(); return; }
@@ -611,7 +613,12 @@
     }
     if (!state.editingId) state.editingId = genId();    // a retry reuses the same id
     const token = openToken;
-    const capture = () => ({ id: state.editingId, from: base, mine: clone(collect()) });
+    const capture = () => {
+      const mine = clone(collect());
+      // Not confirmed yet (still typing): leave the amount and payee out.
+      if (approvalChangePending()) APPROVED_FIELDS.forEach(k => { mine.fields[k] = base.fields[k] || ''; });
+      return { id: state.editingId, from: base, mine };
+    };
     const early = flush ? capture() : null;
     saves++;
     const run = saveChain.then(() => {
@@ -622,15 +629,59 @@
     return run;
   }
 
+  // What the approvers signed for. Changing it voids their approval.
+  const APPROVED_FIELDS = ['amount', 'payee'];
+  function approvedFieldsDiffer(a = {}, b = {}) {
+    return (parseFloat(a.amount) || 0) !== (parseFloat(b.amount) || 0)
+      || (a.payee || '').trim() !== (b.payee || '').trim();
+  }
+  let approvalChangeOk = '';   // the change the user agreed to
+  function approvalChangeKey() {
+    return [openToken, form.elements['amount'].value, form.elements['payee'].value].join('|');
+  }
+  // The amount or payee of an approved form was edited and not yet confirmed.
+  function approvalChangePending() {
+    return !!base && !!(state.signatures.approver1 || state.signatures.approver2)
+      && approvedFieldsDiffer(base.fields, collect().fields)
+      && approvalChangeOk !== approvalChangeKey();
+  }
+  // On leaving the amount or payee: confirm the change, or put it back.
+  function confirmApprovalChange() {
+    if (confirm('This form has been signed by an approver. Changing the amount or payee removes the approval signatures, and it must be approved again. Continue?')) {
+      approvalChangeOk = approvalChangeKey();
+      saveDraft(0);
+    } else {
+      APPROVED_FIELDS.forEach(k => { form.elements[k].value = (base.fields || {})[k] || ''; });
+      syncRequestorSame();
+      computeExcess();
+      saveDraft();
+    }
+    if (reached('approval')) updateApproverButtons();
+  }
+
   async function writeChanges({ id, from, mine }, status) {
     const now = new Date().toISOString();
+    let voided = false;
     const build = cur => {
+      voided = false;
       if (!cur && from) throw { code: 'deleted' };
       // Moving a step only counts from the step this phone was showing.
       if (status && from && (cur.status || 'withdrawal') !== (from.status || 'withdrawal')) throw { code: 'moved' };
       const next = mergeChanges(cur || { id, createdAt: now }, from || {}, mine);
       // (A resent submit that had already arrived keeps the step it's at.)
       next.status = (status && (from || !cur) ? status : next.status) || 'withdrawal';
+      if (from && approvedFieldsDiffer(from.fields, mine.fields)) {
+        ['approver1', 'approver2'].forEach(k => {
+          const sig = next.signatures[k];
+          // A signature made after the change (new in this save) stands.
+          if (!sig || (mine.signatures[k] === sig && (from.signatures || {})[k] !== sig)) return;
+          delete next.signatures[k];
+          next.fields[k + 'Name'] = '';
+          next.fields[k + 'Date'] = '';
+          voided = true;
+        });
+        if (voided) next.status = 'approval';
+      }
       next.fields.status = next.status;
       next.updatedAt = now;
       next.rev = (next.rev || 0) + 1;
@@ -652,10 +703,11 @@
     else setRecords([latest, ...loadRecords()]);
     if (state.editingId === id) {
       if (from && isStage()) {
-        if (status) { formMode = status; form.elements['status'].value = status; }
+        if (status || voided) { formMode = record.status; form.elements['status'].value = record.status; }
         absorb(latest, mine);
       } else if (!from) base = clone(latest);
     }
+    if (voided) toast('Amount or payee changed — it needs both approvals again');
     return record;
   }
 
@@ -857,7 +909,9 @@
     if (busy) return;
     busy = true;
     const token = openToken;
-    try { if (!await persist(newStatus)) return; } finally { busy = false; }
+    let saved;
+    try { saved = await persist(newStatus); } finally { busy = false; }
+    if (!saved || saved.status !== newStatus) return;   // not saved, or sent back for approval
     toast(msg);
     if (token !== openToken) return;                  // already on another form
     dropPendingSave();
@@ -2093,6 +2147,7 @@
       saveDraft();
     });
     form.addEventListener('change', (e) => {
+      if (APPROVED_FIELDS.includes(e.target.name) && approvalChangePending()) { confirmApprovalChange(); return; }
       if (e.target.name === 'requestorSameAsPayee') syncRequestorSame();
       if (e.target.name === 'withExcess') syncCaExcess();
       if (WIZ_NAMES.includes(e.target.name)) {
