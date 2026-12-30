@@ -653,3 +653,21 @@ body.kbd-open .tabbar{display:none;}
   .paf-receipts{max-width:none;page-break-before:always;box-shadow:none;}
   @page{size:letter portrait;margin:8mm;}
 }
+
+/* Loading screen for transaction links (covers the whole app) */
+.linkscreen{display:none;}
+.link-opening .linkscreen{
+  position:fixed;inset:0;z-index:50;background:var(--bg);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  padding:24px;text-align:center;
+}
+.linkscreen__spin{
+  width:34px;height:34px;border-radius:50%;margin-bottom:18px;
+  border:3px solid var(--fill-strong);border-top-color:var(--blue);
+  animation:linkspin .8s linear infinite;
+}
+@keyframes linkspin{to{transform:rotate(360deg);}}
+.linkscreen__title{font-size:20px;font-weight:600;color:var(--label);margin:0;}
+.linkscreen__text{font-size:16px;color:var(--label-2);margin:8px 0 0;max-width:300px;}
+.linkscreen__btn{flex:0 0 auto;width:220px;margin-top:14px;}
+.linkscreen__text + .linkscreen__btn{margin-top:22px;}

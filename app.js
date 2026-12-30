@@ -86,6 +86,7 @@
     { v: 36, notes: 'Links are always short. Sharing a request before submitting it saves it to the cloud as Not Submitted (listed at the top of the Queue), so the link no longer carries the whole form, and photos and signatures are included. Old long links still open.' },
     { v: 37, notes: 'The app updates itself: it checks for a new version when opened, when you come back to it, and every few minutes, and reloads when nothing would be interrupted or lost.' },
     { v: 38, notes: 'New requests save themselves to the cloud as soon as they have a payee or an uploaded document, and wait in the Queue under Not Submitted. Anyone can delete a request that has not been submitted.' },
+    { v: 39, notes: 'Opening a transaction link shows "Opening transaction…" until it is ready, instead of the new-request screen. If it cannot be opened, the app says why and offers Try again or Go to Queue.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -958,6 +959,7 @@
     formMode = modeOf(st);
     switchTab('form');
     setRecordURL(id);
+    showLinkScreen(null);
   }
 
   function updateApproverButtons() {
@@ -1626,6 +1628,7 @@
     currentTab = tab;
     if (tab !== 'form') {
       pendingShareId = null; setRecordURL(null);
+      showLinkScreen(null);
       // Leaving a half-changed answer: go back to the step, not to a new form.
       clearTimeout(advanceTimer);
       if (formMode === 'wizard' && editStage) { formMode = editStage; editStage = null; saveDraft(0); }
@@ -2021,6 +2024,30 @@
     });
   }
 
+  // Full-screen message while a transaction link opens, so nobody lands on the
+  // new-request screen by mistake. null hides it.
+  const LINK_SCREEN = {
+    loading: ['Opening transaction…', ''],
+    slow:    ['Still opening…', 'This is taking longer than usual. Check your internet connection.'],
+    error:   ['Couldn\'t open the transaction', 'Check your internet connection and try again.'],
+    missing: ['Transaction not found', 'It may have been deleted, or the link is incomplete.'],
+  };
+  let linkTimer;
+  function showLinkScreen(kind) {
+    clearTimeout(linkTimer);
+    document.documentElement.classList.toggle('link-opening', !!kind);
+    $('#app').inert = !!kind;
+    if (!kind) return;
+    const [title, text] = LINK_SCREEN[kind];
+    $('#linkTitle').textContent = title;
+    $('#linkText').textContent = text;
+    $('#linkText').hidden = !text;
+    $('#linkSpin').hidden = kind === 'error' || kind === 'missing';
+    $('#linkRetry').hidden = kind === 'loading' || kind === 'missing';
+    $('#linkQueue').hidden = kind === 'loading';
+    if (kind === 'loading') linkTimer = setTimeout(() => showLinkScreen('slow'), 10000);
+  }
+
   // Load one transaction straight from Firestore (much faster than waiting
   // for the whole list, which carries every form's photos).
   async function fetchRecord(id) {
@@ -2030,8 +2057,7 @@
       if (pendingShareId !== id) return;              // opened meanwhile, or user moved on
       if (!rec) {
         pendingShareId = null;
-        setRecordURL(null);
-        toast('Transaction not found — it may have been deleted.');
+        showLinkScreen('missing');
         return;
       }
       setRecords([rec, ...loadRecords().filter(r => r.id !== id)]);
@@ -2039,8 +2065,7 @@
       openStage(id);
     } catch (err) {
       console.error('Load failed', err);
-      if (pendingShareId === id)                      // the list may still bring it in
-        toast('Still loading… if this takes long, check your connection and reload.');
+      if (pendingShareId === id) showLinkScreen('error');   // the list may still bring it in
     }
   }
 
@@ -2052,13 +2077,13 @@
       const id = mid[1];
       if (loadRecords().find(r => r.id === id)) { openStage(id); return true; }
       pendingShareId = id;
-      toast('Loading transaction…');
+      showLinkScreen('loading');
       fetchRecord(id);
       return true;
     }
     // Self-contained snapshot (#t=...): long links made by older versions still open.
     const m = (location.hash || '').match(/[#&]t=([^&]+)/);
-    if (!m) return false;
+    if (!m) { showLinkScreen(null); return false; }
     try {
       const data = JSON.parse(b64DecodeUnicode(fromUrlSafe(m[1])));
       if (data && data.fields) {
@@ -2070,10 +2095,12 @@
         applyRecord({ fields, signatures: sig ? { requestor: sig } : {} });
         formMode = 'create';
         history.replaceState(null, '', location.pathname + location.search);  // don't re-import on refresh
+        showLinkScreen(null);
         toast('Shared transaction loaded');
         return true;
       }
     } catch (e) {}
+    showLinkScreen('missing');                        // a broken or cut-off link
     return false;
   }
 
@@ -2351,6 +2378,8 @@
       switchTab('form');
     });
     $('#btnBack').addEventListener('click', backFromPreview);
+    $('#linkRetry').addEventListener('click', () => location.reload());
+    $('#linkQueue').addEventListener('click', () => switchTab('queue'));
     $('#btnNew').addEventListener('click', startNew);
     window.addEventListener('beforeunload', e => { if (currentTab === 'form' && hasUnsent()) e.preventDefault(); });
     // Phones can close a hidden app without warning: save right away.
