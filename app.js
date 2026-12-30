@@ -87,6 +87,7 @@
     { v: 37, notes: 'The app updates itself: it checks for a new version when opened, when you come back to it, and every few minutes, and reloads when nothing would be interrupted or lost.' },
     { v: 38, notes: 'New requests save themselves to the cloud as soon as they have a payee or an uploaded document, and wait in the Queue under Not Submitted. Anyone can delete a request that has not been submitted.' },
     { v: 39, notes: 'Opening a transaction link shows "Opening transaction…" until it is ready, instead of the new-request screen. If it cannot be opened, the app says why and offers Try again or Go to Queue.' },
+    { v: 40, notes: 'A logged-in admin can change the amount of an approved form without it needing approval again. Changing the payee still does.' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -628,7 +629,7 @@
       const mine = clone(collect());
       // Not confirmed yet (still typing): leave the amount and payee out.
       if (approvalChangePending()) APPROVED_FIELDS.forEach(k => { mine.fields[k] = base.fields[k] || ''; });
-      return { id: state.editingId, from: base, mine };
+      return { id: state.editingId, from: base, mine, admin: isAdmin };
     };
     const early = flush ? capture() : null;
     saves++;
@@ -640,11 +641,14 @@
     return run;
   }
 
-  // What the approvers signed for. Changing it voids their approval.
+  // What the approvers signed for. Changing it voids their approval, except
+  // that an admin may correct the amount without a new approval.
   const APPROVED_FIELDS = ['amount', 'payee'];
-  function approvedFieldsDiffer(a = {}, b = {}) {
-    return (parseFloat(a.amount) || 0) !== (parseFloat(b.amount) || 0)
-      || (a.payee || '').trim() !== (b.payee || '').trim();
+  function amountDiffers(a = {}, b = {}) {
+    return (parseFloat(a.amount) || 0) !== (parseFloat(b.amount) || 0);
+  }
+  function approvedFieldsDiffer(a = {}, b = {}, admin = isAdmin) {
+    return (!admin && amountDiffers(a, b)) || (a.payee || '').trim() !== (b.payee || '').trim();
   }
   let approvalChangeOk = '';   // the change the user agreed to
   function approvalChangeKey() {
@@ -658,11 +662,13 @@
   }
   // On leaving the amount or payee: confirm the change, or put it back.
   function confirmApprovalChange() {
-    if (confirm('This form has been signed by an approver. Changing the amount or payee removes the approval signatures, and it must be approved again. Continue?')) {
+    const what = isAdmin ? 'payee' : 'amount or payee';
+    if (confirm('This form has been signed by an approver. Changing the ' + what + ' removes the approval signatures, and it must be approved again. Continue?')) {
       approvalChangeOk = approvalChangeKey();
       saveDraft(0);
     } else {
-      APPROVED_FIELDS.forEach(k => { form.elements[k].value = (base.fields || {})[k] || ''; });
+      APPROVED_FIELDS.filter(k => !(isAdmin && k === 'amount'))
+        .forEach(k => { form.elements[k].value = (base.fields || {})[k] || ''; });
       syncRequestorSame();
       computeExcess();
       saveDraft();
@@ -670,7 +676,7 @@
     if (reached('approval')) updateApproverButtons();
   }
 
-  async function writeChanges({ id, from, mine }, status) {
+  async function writeChanges({ id, from, mine, admin }, status) {
     const now = new Date().toISOString();
     let voided = false;
     const build = cur => {
@@ -681,7 +687,7 @@
       const next = mergeChanges(cur || { id, createdAt: now }, from || {}, mine);
       // (A resent submit that had already arrived keeps the step it's at.)
       next.status = (status && (from || !cur) ? status : next.status) || 'withdrawal';
-      if (from && approvedFieldsDiffer(from.fields, mine.fields)) {
+      if (from && approvedFieldsDiffer(from.fields, mine.fields, admin)) {
         ['approver1', 'approver2'].forEach(k => {
           const sig = next.signatures[k];
           // A signature made after the change (new in this save) stands.
@@ -720,6 +726,8 @@
       } else if (!from) base = clone(latest);
     }
     if (voided) toast('Amount or payee changed — it needs both approvals again');
+    else if (admin && from && amountDiffers(from.fields, mine.fields) && (record.signatures.approver1 || record.signatures.approver2))
+      toast('Amount changed by admin — approvals kept');
     return record;
   }
 
@@ -2442,7 +2450,7 @@
 
     // admin login / logout
     $$('.js-admin').forEach(b => b.addEventListener('click', () => {
-      if (isAdmin) { isAdmin = false; renderAdmin(); toast('Logged out of admin'); }
+      if (isAdmin) { flushAutoSave(); isAdmin = false; renderAdmin(); toast('Logged out of admin'); }
       else openAdminModal();
     }));
     $$('#adminModal [data-close]').forEach(el => el.addEventListener('click', closeAdminModal));
