@@ -407,6 +407,10 @@ body.kbd-open .tabbar{display:none;}
 }
 /* During preview the tab bar is hidden, so only clear the safe area */
 #previewActions{padding-bottom:calc(var(--safe-b) + 20px);}
+/* On a transaction: View PAF and Download PDF side by side, next step below */
+#formActions{flex-wrap:wrap;}
+#btnPreview,#btnFormPdf{flex:1 1 0;}
+.btn--row{flex:1 0 100%;}
 
 .btn{
   border:0;border-radius:var(--radius-ctrl);padding:13px 16px;font-size:17px;font-weight:600;
@@ -438,7 +442,7 @@ body.kbd-open .tabbar{display:none;}
 .tag{font-size:12px;font-weight:500;padding:3px 9px;border-radius:7px;background:var(--fill);color:var(--label-2);}
 .tag--type{background:var(--blue-tint);color:var(--blue);}
 .tag--cat{background:var(--green-tint);color:var(--accent-d);}
-.hcard__actions{display:flex;gap:14px;margin-top:12px;}
+.hcard__actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:12px;}
 .linkbtn{background:none;border:0;color:var(--blue);font-size:15px;font-weight:400;padding:2px 0;}
 .linkbtn--danger{color:var(--red);}
 .hcard__txnno{font-size:12px;font-weight:700;color:var(--blue);letter-spacing:.02em;margin-top:2px;}
@@ -671,3 +675,19 @@ body.kbd-open .tabbar{display:none;}
 .linkscreen__text{font-size:16px;color:var(--label-2);margin:8px 0 0;max-width:300px;}
 .linkscreen__btn{flex:0 0 auto;width:220px;margin-top:14px;}
 .linkscreen__text + .linkscreen__btn{margin-top:22px;}
+
+/* Download PDF: page thumbnails, tap to turn */
+.pdfpages__status{font-size:14px;color:var(--label-2);margin:0 0 12px;}
+.pdfpages{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-height:52vh;overflow-y:auto;-webkit-overflow-scrolling:touch;}
+.pdfpage{border:0;padding:0;background:none;text-align:center;font-size:12px;color:var(--label-2);}
+.pdfpage__box{
+  display:flex;align-items:center;justify-content:center;aspect-ratio:1/1.2;padding:6px;margin-bottom:4px;
+  background:var(--fill);border-radius:10px;position:relative;overflow:hidden;
+}
+.pdfpage__box img{max-width:100%;max-height:100%;display:block;background:#fff;}
+.pdfpage__turn{
+  position:absolute;right:5px;bottom:5px;width:28px;height:28px;border-radius:50%;
+  background:var(--blue);color:#fff;font-size:17px;line-height:28px;
+}
+.pdfpage--bad .pdfpage__box{color:var(--red);padding:12px;}
+.pdfpages__btn{width:100%;margin-top:14px;}

@@ -7,7 +7,7 @@
   <meta name="description" content="Fill out, sign, and export the Church Payment Approval Form (PAF) from your phone." />
   <title>Payment Approval Form</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="stylesheet" href="styles.css?v=40" />
+  <link rel="stylesheet" href="styles.css?v=41" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23007aff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/><path d='M14 3v5h5'/><path d='M9 13h6'/><path d='M9 17h6'/></svg>" />
   <!-- Opened from a transaction link: show the loading screen from the very
        first paint, never the new-request screen. -->
@@ -324,20 +324,21 @@
     <!-- ============ FORM ACTION BAR ============ -->
     <div class="actionbar" id="formActions">
       <button class="btn btn--ghost" id="btnClear" type="button" hidden>Clear</button>
-      <button class="btn btn--primary" id="btnPreview" type="button" hidden>Preview</button>
+      <button class="btn btn--primary" id="btnPreview" type="button" hidden>View PAF</button>
+      <button class="btn btn--primary" id="btnFormPdf" type="button" hidden>Download PDF</button>
       <button class="btn btn--accent" id="btnSubmitRequest" type="button" hidden>Submit ›</button>
-      <button class="btn btn--accent" id="btnMarkWithdrawn" type="button" hidden>Mark withdrawn ✓</button>
-      <button class="btn btn--accent" id="btnConfirmAck" type="button" hidden>Confirm receipt ✓</button>
-      <button class="btn btn--accent" id="btnSubmitDocs" type="button" hidden>Submit docs ›</button>
-      <button class="btn btn--accent" id="btnFinishApproval" type="button" hidden>Finish approval ✓</button>
-      <button class="btn btn--accent" id="btnMarkRecorded" type="button" hidden>Mark recorded ✓</button>
+      <button class="btn btn--accent btn--row" id="btnMarkWithdrawn" type="button" hidden>Mark withdrawn ✓</button>
+      <button class="btn btn--accent btn--row" id="btnConfirmAck" type="button" hidden>Confirm receipt ✓</button>
+      <button class="btn btn--accent btn--row" id="btnSubmitDocs" type="button" hidden>Submit docs ›</button>
+      <button class="btn btn--accent btn--row" id="btnFinishApproval" type="button" hidden>Finish approval ✓</button>
+      <button class="btn btn--accent btn--row" id="btnMarkRecorded" type="button" hidden>Mark recorded ✓</button>
     </div>
 
     <!-- ============ PREVIEW ACTION BAR ============ -->
     <div class="actionbar" id="previewActions" hidden>
       <button class="btn btn--ghost" id="btnEditFromPreview" type="button">Edit</button>
-      <button class="btn btn--primary" id="btnPrint" type="button">Open PDF</button>
-      <button class="btn btn--accent" id="btnPng" type="button">Save image</button>
+      <button class="btn btn--primary" id="btnPng" type="button">Save image</button>
+      <button class="btn btn--accent" id="btnPreviewPdf" type="button">Download PDF</button>
     </div>
   </div>
 
@@ -404,6 +405,20 @@
     </form>
   </div>
 
+  <!-- Download PDF: check the pages, then download -->
+  <div class="modal" id="pdfModal" hidden>
+    <div class="modal__backdrop" data-close></div>
+    <div class="modal__sheet">
+      <div class="modal__head">
+        <strong>Download PDF</strong>
+        <button class="modal__x" type="button" data-close aria-label="Close">✕</button>
+      </div>
+      <p class="pdfpages__status" id="pdfStatus" role="status"></p>
+      <div class="pdfpages" id="pdfPages"></div>
+      <button class="btn btn--accent pdfpages__btn" id="btnPdfDownload" type="button" disabled>Download PDF</button>
+    </div>
+  </div>
+
   <!-- Version history -->
   <div class="modal" id="versionModal" hidden>
     <div class="modal__backdrop" data-close></div>
@@ -419,8 +434,8 @@
   <!-- Toast -->
   <div class="toast" id="toast" hidden></div>
 
-  <script src="firebase-config.js?v=40"></script>
-  <script type="module" src="firebase-init.js?v=40"></script>
-  <script src="app.js?v=40"></script>
+  <script src="firebase-config.js?v=41"></script>
+  <script type="module" src="firebase-init.js?v=41"></script>
+  <script src="app.js?v=41"></script>
 </body>
 </html>

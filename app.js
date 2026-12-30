@@ -88,6 +88,7 @@
     { v: 38, notes: 'New requests save themselves to the cloud as soon as they have a payee or an uploaded document, and wait in the Queue under Not Submitted. Anyone can delete a request that has not been submitted.' },
     { v: 39, notes: 'Opening a transaction link shows "Opening transaction…" until it is ready, instead of the new-request screen. If it cannot be opened, the app says why and offers Try again or Go to Queue.' },
     { v: 40, notes: 'A logged-in admin can change the amount of an approved form without it needing approval again. Changing the payee still does.' },
+    { v: 41, notes: 'View PAF and Download PDF are on every Queue card, on open transactions and in History. The PDF has the form on page 1, then one page per receipt, turned the right way up automatically. Tap a page to turn it by hand before downloading. (Replaces Preview and Open PDF.)' },
   ];
   const APP_VERSION = CHANGELOG[CHANGELOG.length - 1].v;
 
@@ -426,7 +427,7 @@
 
   // Which action-bar buttons show for the current mode.
   function renderStageActions() {
-    ['#btnSubmitRequest', '#btnClear', '#btnPreview', '#btnSubmitDocs',
+    ['#btnSubmitRequest', '#btnClear', '#btnPreview', '#btnFormPdf', '#btnSubmitDocs',
      '#btnMarkWithdrawn', '#btnConfirmAck', '#btnFinishApproval', '#btnMarkRecorded']
       .forEach(id => { $(id).hidden = true; });
     if (currentTab !== 'form') { $('#formActions').hidden = true; return; }
@@ -437,29 +438,29 @@
         $('#btnSubmitRequest').hidden = false;
         break;
       case 'withdrawal':
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
         $('#btnMarkWithdrawn').hidden = false;
         break;
       case 'acknowledgement':
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
         $('#btnConfirmAck').hidden = false;
         break;
       case 'documents':
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
         $('#btnSubmitDocs').hidden = false;
         break;
       case 'approval':
         // Both signatures complete the approval by themselves; the button is
         // only for finishing one that couldn't be saved at the time.
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
         $('#btnFinishApproval').hidden = !bothApproversSigned();
         break;
       case 'recording':
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
         $('#btnMarkRecorded').hidden = false;
         break;
       default: // done
-        $('#btnPreview').hidden = false;
+        $('#btnPreview').hidden = $('#btnFormPdf').hidden = false;
     }
   }
 
@@ -1429,7 +1430,11 @@
         ${f.txnNo ? `<div class="hcard__txnno">${escapeHtml(f.txnNo)}</div>` : ''}
         <div class="hcard__meta">${escapeHtml([f.txnType, f.category, date].filter(Boolean).join(' · '))}</div>
         ${f.purpose ? `<div class="hcard__meta">${escapeHtml(f.purpose)}</div>` : ''}
-        ${isAdmin || r.status === 'draft' ? `<div class="hcard__actions"><button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button></div>` : ''}
+        <div class="hcard__actions">
+          <button class="btn btn--sm btn--primary" data-act="preview" data-id="${escapeHtml(r.id)}">View PAF</button>
+          <button class="btn btn--sm btn--primary" data-act="pdf" data-id="${escapeHtml(r.id)}">Download PDF</button>
+          ${isAdmin || r.status === 'draft' ? `<button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button>` : ''}
+        </div>
       </div>
       <span class="hcard__chev">›</span>`;
     return card;
@@ -1517,7 +1522,8 @@
           ${docThumbs}
           <div class="hcard__actions">
             <button class="linkbtn" data-act="open" data-id="${escapeHtml(r.id)}">Open</button>
-            <button class="linkbtn" data-act="preview" data-id="${escapeHtml(r.id)}">Preview</button>
+            <button class="linkbtn" data-act="preview" data-id="${escapeHtml(r.id)}">View PAF</button>
+            <button class="linkbtn" data-act="pdf" data-id="${escapeHtml(r.id)}">Download PDF</button>
             <button class="linkbtn" data-act="dup" data-id="${escapeHtml(r.id)}">Duplicate</button>
             ${isAdmin ? `<button class="linkbtn linkbtn--danger" data-act="del" data-id="${escapeHtml(r.id)}">Delete</button>` : ''}
           </div>
@@ -1547,8 +1553,11 @@
         applyRecord(rec);
         state.editingId = id;
         base = clone(rec);
-        formMode = rec.status || 'withdrawal';
+        formMode = modeOf(rec.status || 'withdrawal');
         showPreview();
+        break;
+      case 'pdf':
+        openPdfSheet(rec);
         break;
       case 'dup': {
         applyRecord(rec);
@@ -1663,6 +1672,7 @@
     $('#previewMount').innerHTML = buildPreviewHTML(collect());
     $('#viewForm').hidden = true;
     $('#viewHistory').hidden = true;
+    $('#viewQueue').hidden = true;
     $('#viewPreview').hidden = false;
     $('#formActions').hidden = true;
     $('#previewActions').hidden = false;
@@ -1671,7 +1681,7 @@
     $('#btnNew').hidden = true;
     $('#btnShare').hidden = false;
     fitText($('#previewMount'));
-    $('#topbarTitle').textContent = 'Preview';
+    $('#topbarTitle').textContent = 'View PAF';
     window.scrollTo(0, 0);
   }
 
@@ -1732,13 +1742,15 @@
 
   // Signature image resting on a line: box (x,y,w,h) in base px
   function S(key, x, y, w, h) {
-    const d = state.signatures[key];
+    const d = previewSigs[key];
     if (!d) return '';
     return `<span class="pf-sig" style="left:${px(x)}%;top:${py(y)}%;width:${px(w)}%;height:${py(h)}%">
       <img src="${safeImg(d)}" alt="signature"></span>`;
   }
 
+  let previewSigs = {};   // signatures of the record being drawn
   function buildPreviewHTML(rec) {
+    previewSigs = rec.signatures || {};
     const f = rec.fields;
     const isFO = f.category === 'Fast Offering';
     let o = '';
@@ -1845,24 +1857,6 @@
     });
   }
 
-  // Load an image (data: or remote URL) and return its dataURL + pixel size.
-  function imgToData(src) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth; c.height = img.naturalHeight;
-        c.getContext('2d').drawImage(img, 0, 0);
-        let data = src;
-        try { data = c.toDataURL('image/jpeg', 0.92); } catch {}
-        resolve({ data, w: img.naturalWidth || 1, h: img.naturalHeight || 1 });
-      };
-      img.onerror = reject;
-      img.src = src;
-    });
-  }
-
   // Save a blob to the device. Prefers the share sheet (so phones can save
   // straight to the photo gallery); falls back to a file download.
   async function shareOrDownloadBlob(blob, filename, okMsg) {
@@ -1895,38 +1889,188 @@
     }
   }
 
-  // Open a rendered PDF of the current form (form sheet + one page per receipt).
-  async function doPdf() {
-    const sheet = $('#pafSheet .paf-fill');
-    if (!sheet) return;
-    toast('Building PDF…');
+  /* ---------- Download PDF ----------
+     The form on page 1, then one A4 page per document, turned the right way
+     up. The app reads the text at each rotation (on this device) to find which
+     way is up; the user sees every page first and can turn any by tapping. */
+  const OCR = {
+    lib:  'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js',
+    core: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
+    lang: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int',
+  };
+  const knownTurn = new Map();   // document -> degrees, for as long as the app is open
+  let pdfJob = null;             // { form, pages, name } behind the open sheet
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('image'));
+      img.src = src;
+    });
+  }
+  // The image turned clockwise by deg, with its longer side at most `side` px
+  // (or exactly `side` when grow is set).
+  function turnedCanvas(img, deg, side = Infinity, grow = false) {
+    const W = img.naturalWidth, H = img.naturalHeight, ratio = side / Math.max(W, H);
+    const k = grow ? ratio : Math.min(1, ratio), sideways = deg % 180 !== 0;
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round((sideways ? H : W) * k));
+    c.height = Math.max(1, Math.round((sideways ? W : H) * k));
+    const x = c.getContext('2d');
+    x.fillStyle = '#fff';
+    x.fillRect(0, 0, c.width, c.height);
+    x.translate(c.width / 2, c.height / 2);
+    x.rotate(deg * Math.PI / 180);
+    x.drawImage(img, -W * k / 2, -H * k / 2, W * k, H * k);
+    return c;
+  }
+
+  // How many letters of clearly readable words the page has at this rotation.
+  async function readableText(worker, img, deg) {
+    const { data } = await worker.recognize(turnedCanvas(img, deg, 1400, true), {},
+      { text: false, blocks: false, hocr: false, tsv: true });
+    return (data.tsv || '').split('\n').reduce((sum, line) => {
+      const w = line.split('\t');
+      return w[0] === '5' && +w[10] >= 70 && /[A-Za-z]{3,}/.test(w[11] || '') ? sum + w[11].length : sum;
+    }, 0);
+  }
+  // Degrees to turn the page so its text is upright; 0 when it can't tell.
+  async function uprightTurn(worker, img) {
+    const wide = img.naturalWidth > img.naturalHeight;
+    const score = {};
+    for (const deg of wide ? [270, 0, 90, 180] : [0, 270, 90, 180]) {   // likeliest first
+      score[deg] = await readableText(worker, img, deg);
+      if (score[deg] >= 60) return deg;                // plenty of text: that's it
+    }
+    const best = [270, 90, 180].sort((a, b) => score[b] - score[a])[0];
+    return score[best] >= 12 && score[best] >= 3 * score[0] ? best : 0;
+  }
+
+  const within = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+
+  // Draw the form off screen (so this works from anywhere) as a picture.
+  async function drawForm(rec) {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-10000px;top:0;width:900px;';
+    host.innerHTML = buildPreviewHTML(rec).replace('id="pafSheet"', '');
+    document.body.appendChild(host);
+    try {
+      await Promise.all($$('img', host).map(im => im.decode().catch(() => {
+        if (im.classList.contains('paf-bg')) throw new Error('form image');   // never a blank form
+      })));
+      fitText(host);
+      const c = await window.html2canvas(host.querySelector('.paf-fill'),
+        { scale: BW * 1.4 / 900, backgroundColor: '#fff', useCORS: true });
+      return { data: c.toDataURL('image/jpeg', 0.92), w: c.width, h: c.height };
+    } finally { host.remove(); }
+  }
+
+  async function openPdfSheet(rec) {
+    const job = pdfJob = {
+      name: ('PAF_' + (rec.fields.txnNo || rec.fields.payee || 'form')).replace(/[^a-z0-9_\-]+/gi, '_') + '.pdf',
+      form: null,
+      pages: (rec.receipts || []).map(src => ({ src, deg: knownTurn.get(src) || 0, img: null, turned: null, bad: false, byHand: false })),
+    };
+    const open = () => pdfJob === job;
+    const say = t => { if (open()) $('#pdfStatus').textContent = t; };
+    $('#btnPdfDownload').disabled = true;
+    $('#pdfModal').hidden = false;
+    renderPdfPages();
+    say('Preparing the form…');
     try {
       if (!window.html2canvas) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
       if (!window.jspdf) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
-      const { jsPDF } = window.jspdf;
-      const scale = Math.max(1.5, (BW / (sheet.offsetWidth || BW)) * 1.4);
-      const canvas = await window.html2canvas(sheet, { scale, backgroundColor: '#fff', useCORS: true });
-      const pdf = new jsPDF({ orientation: canvas.width >= canvas.height ? 'l' : 'p', unit: 'pt', format: [canvas.width, canvas.height] });
-      pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, canvas.width, canvas.height);
-      // supporting documents — one per page
-      const receipts = collect().receipts || [];
-      for (const src of receipts) {
-        try {
-          const im = await imgToData(src);
-          pdf.addPage([im.w, im.h], im.w >= im.h ? 'l' : 'p');
-          pdf.addImage(im.data, 'JPEG', 0, 0, im.w, im.h);
-        } catch {}
-      }
-      const f = collect().fields;
-      const name = ('PAF_' + (f.txnNo || f.payee || 'form')).replace(/[^a-z0-9_\-]+/gi, '_') + '.pdf';
-      const blob = pdf.output('blob');
-      const url = URL.createObjectURL(blob);
-      const win = window.open(url, '_blank');            // open the PDF itself
-      if (!win) await shareOrDownloadBlob(blob, name, 'PDF ready');
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      job.form = await drawForm(rec);
     } catch (e) {
-      toast('PDF needs internet — opening print instead');
-      window.print();
+      console.error('PDF form failed', e);
+      say('Couldn\'t prepare the PDF. Check your internet connection, then close this and try again.');
+      return;
+    }
+    if (!open()) return;
+    renderPdfPages();
+
+    for (const p of job.pages) {
+      try { p.img = await loadImage(safeImg(p.src)); turnPage(p, p.deg); } catch { p.bad = true; }
+      if (!open()) return;
+    }
+    renderPdfPages();
+
+    const todo = job.pages.filter(p => !p.bad && !knownTurn.has(p.src));
+    let unchecked = 0, worker = null;
+    if (todo.length) {
+      say('Getting ready to check which way up the documents are…');
+      try {
+        if (!window.Tesseract) await within(loadScript(OCR.lib), 30000);
+        worker = await within(window.Tesseract.createWorker('eng', 1,
+          { corePath: OCR.core, langPath: OCR.lang, cacheMethod: 'none', errorHandler: () => {} }), 60000);
+        await worker.setParameters({ tessedit_pageseg_mode: '11' });   // text anywhere on the page
+        for (let i = 0; i < todo.length && open(); i++) {
+          const p = todo[i];
+          say(`Checking which way up the documents are: ${i + 1} of ${todo.length}`);
+          const deg = await within(uprightTurn(worker, p.img), 60000);
+          if (p.byHand) continue;                      // the user already turned it
+          knownTurn.set(p.src, deg);
+          turnPage(p, deg);
+          if (open()) renderPdfPages();
+        }
+      } catch (e) {
+        console.error('Orientation check failed', e);
+        unchecked = todo.filter(p => !knownTurn.has(p.src)).length;
+      } finally { if (worker) worker.terminate(); }
+    }
+    if (!open()) return;
+    const bad = job.pages.filter(p => p.bad).length;
+    say([bad ? `${bad} document${bad > 1 ? 's' : ''} couldn't be opened and won't be in the PDF.` : '',
+      unchecked ? 'Couldn\'t check which way up every document is.' : '',
+      job.pages.length > bad ? 'Tap a page if it needs turning.' : (job.pages.length ? '' : 'This form has no documents, so the PDF has just the form.')]
+      .filter(Boolean).join(' '));
+    $('#btnPdfDownload').disabled = false;
+  }
+
+  // Prepare the turned picture now, so Download itself is quick.
+  function turnPage(p, deg) {
+    p.deg = ((deg % 360) + 360) % 360;
+    const jpeg = /^data:image\/jpe?g/.test(p.src);
+    const c = p.deg || !jpeg ? turnedCanvas(p.img, p.deg) : null;   // upright photos stay untouched
+    p.turned = c ? { data: c.toDataURL('image/jpeg', 0.92), w: c.width, h: c.height }
+      : { data: p.src, w: p.img.naturalWidth, h: p.img.naturalHeight };
+  }
+
+  function renderPdfPages() {
+    const job = pdfJob;
+    if (!job) return;
+    const pic = d => d ? `<img src="${safeImg(d)}" alt="">` : '…';
+    $('#pdfPages').innerHTML =
+      `<div class="pdfpage"><div class="pdfpage__box">${pic(job.form && job.form.data)}</div>1 · Form</div>`
+      + job.pages.map((p, i) => p.bad
+        ? `<div class="pdfpage pdfpage--bad"><div class="pdfpage__box">Couldn't open this document</div>Document ${i + 1}</div>`
+        : `<button type="button" class="pdfpage" data-i="${i}" aria-label="Turn document ${i + 1}"><div class="pdfpage__box">${pic(p.turned && p.turned.data)}<span class="pdfpage__turn" aria-hidden="true">↻</span></div>${i + 2} · Document ${i + 1}</button>`
+      ).join('');
+  }
+
+  function closePdfModal() { $('#pdfModal').hidden = true; pdfJob = null; $('#pdfPages').innerHTML = ''; }
+
+  // A4 page, upright or sideways to suit the picture, which is fitted and centred.
+  function addPdfPage(pdf, pic, first) {
+    const land = pic.w > pic.h;
+    if (!first) pdf.addPage('a4', land ? 'l' : 'p');
+    const PW = pdf.internal.pageSize.getWidth(), PH = pdf.internal.pageSize.getHeight(), M = 18;
+    const k = Math.min((PW - 2 * M) / pic.w, (PH - 2 * M) / pic.h, 2);   // don't blow up tiny pictures
+    pdf.addImage(pic.data, 'JPEG', (PW - pic.w * k) / 2, (PH - pic.h * k) / 2, pic.w * k, pic.h * k);
+  }
+
+  async function downloadPdf() {
+    const job = pdfJob;
+    if (!job || !job.form) return;
+    try {
+      const pdf = new window.jspdf.jsPDF({ orientation: 'p', unit: 'pt', format: 'a4' });
+      addPdfPage(pdf, job.form, true);
+      job.pages.filter(p => p.turned).forEach(p => addPdfPage(pdf, p.turned));
+      await shareOrDownloadBlob(pdf.output('blob'), job.name, 'PDF downloaded');
+    } catch (e) {
+      console.error('PDF failed', e);
+      toast('Couldn\'t create the PDF. Please try again.');
     }
   }
 
@@ -1946,7 +2090,7 @@
         .replace(/[^a-z0-9_\-]+/gi, '_');
       canvas.toBlob(blob => { shareOrDownloadBlob(blob, name + '.png', 'Image saved'); }, 'image/png');
     } catch (e) {
-      toast('Image export needs internet — use Open PDF');
+      toast('Image export needs internet — use Download PDF');
     }
   }
 
@@ -2371,8 +2515,22 @@
     // action bar
     $('#btnPreview').addEventListener('click', showPreview);
     $('#btnClear').addEventListener('click', clearRequest);
-    $('#btnPrint').addEventListener('click', doPdf);
+    $('#btnFormPdf').addEventListener('click', () => openPdfSheet(collect()));
+    $('#btnPreviewPdf').addEventListener('click', () => openPdfSheet(collect()));
     $('#btnPng').addEventListener('click', doPng);
+    $('#btnPdfDownload').addEventListener('click', downloadPdf);
+    $$('#pdfModal [data-close]').forEach(el => el.addEventListener('click', closePdfModal));
+    $('#pdfPages').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-i]');
+      const p = b && pdfJob && pdfJob.pages[+b.dataset.i];
+      if (!p || !p.img) return;
+      p.byHand = true;
+      turnPage(p, p.deg + 90);
+      knownTurn.set(p.src, p.deg);
+      const y = $('#pdfPages').scrollTop;
+      renderPdfPages();
+      $('#pdfPages').scrollTop = y;
+    });
 
     // document viewer (History)
     $('#docSave').addEventListener('click', saveCurrentDoc);
@@ -2380,9 +2538,9 @@
     $('#docNext').addEventListener('click', () => { if (docState.idx < docState.list.length - 1) { docState.idx++; renderDocView(); } });
     $$('#docModal [data-close]').forEach(el => el.addEventListener('click', closeDocViewer));
     $('#btnEditFromPreview').addEventListener('click', () => {
-      if (!isStage()) { backFromPreview(); return; }
+      if (!isStage() && !isDraft()) { backFromPreview(); return; }
       setRecordURL(state.editingId);
-      editAll = true;
+      editAll = isStage();
       switchTab('form');
     });
     $('#btnBack').addEventListener('click', backFromPreview);
@@ -2404,8 +2562,8 @@
     $('#queueList').addEventListener('click', (e) => {
       const card = e.target.closest('[data-act]');
       if (!card) return;
-      if (card.dataset.act === 'del') deleteRecord(card.dataset.id);
-      else openStage(card.dataset.id);
+      if (card.dataset.act === 'stage') openStage(card.dataset.id);
+      else historyAction(card.dataset.act, card.dataset.id);
     });
 
     // Edit / Done editing: toggle the whole form for this step
@@ -2480,6 +2638,7 @@
       if (!$('#docModal').hidden) closeDocViewer();
       if (!$('#versionModal').hidden) closeVersionModal();
       if (!$('#adminModal').hidden) closeAdminModal();
+      if (!$('#pdfModal').hidden) closePdfModal();
       const cm = $('#choiceModal');
       if (!cm.hidden && cm._finish) cm._finish(null);
     });
@@ -2538,7 +2697,7 @@
       && (currentTab === 'queue' || currentTab === 'history')
       && window.scrollY <= 0
       && sigModal.hidden && $('#docModal').hidden
-      && $('#versionModal').hidden && $('#choiceModal').hidden && $('#adminModal').hidden;
+      && $('#versionModal').hidden && $('#choiceModal').hidden && $('#adminModal').hidden && $('#pdfModal').hidden;
   }
   function ptrReset() {
     const ind = $('#ptr');

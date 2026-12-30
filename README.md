@@ -27,9 +27,10 @@ connection is needed to save.
   History (via the share sheet, so phones can save straight to the gallery).
 - **Filled-out form output** — your entries are overlaid directly onto the
   **actual Payment Approval Form image** (checkmarks, text, signatures, and the
-  clerk boxes land in their real positions), not a re-drawn copy. **Open PDF**
-  builds the form as a real PDF (with a page per receipt) and opens it, or
-  **Save image** exports a PNG.
+  clerk boxes land in their real positions), not a re-drawn copy. **Download PDF**
+  (on every transaction) puts the form on page 1 and each receipt on its own A4
+  page, turned the right way up; tap a page to turn it by hand first. **View
+  PAF** shows the filled-out form, and **Save image** exports it as a PNG.
 - **Required-field checks** — a form can't be submitted or advanced to the next
   stage until that stage's required fields are filled; anything missing is
   highlighted.
@@ -133,7 +134,9 @@ automatically.
 Forms, signatures, and photos are stored in the project's Firestore database,
 and nothing is stored on the device. Anyone with access under the Firestore
 rules can read them. Other network requests are CDN fetches of the Firebase
-SDK, `html2canvas` (for **Save image**) and `jsPDF` (for **Open PDF**).
+SDK, `html2canvas` and `jsPDF` (for **Save image** and **Download PDF**), and
+`tesseract.js`, which finds which way up receipts are by reading them on the
+device; they aren't sent anywhere.
 
 ## Tech
 
